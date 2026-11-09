@@ -557,6 +557,18 @@ mod tests {
         0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
     ];
 
+    // SHA-256 of `PNG`. The fakes report it directly so that the checks that run
+    // before image decoding also run on platforms without the native decoder.
+    const PNG_SHA256: &str = "abc58d5127d7cdf313beb9ec8ee839860a9c6bfbc48c8b8eb6a3f7d8bb63de6f";
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn png_sha256_constant_matches_the_native_decoder() {
+        let image = TestImage::new();
+        fs::write(image.path(), PNG).unwrap();
+        assert_eq!(image_info(image.path()).unwrap().0, PNG_SHA256);
+    }
+
     static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
     struct TestImage(PathBuf);
     impl TestImage {
@@ -743,7 +755,9 @@ mod tests {
         assert!(backend.identity(42).is_ok());
     }
 
+    // Some cases are constructed only by macOS-only tests (PNG decoding is native).
     #[derive(Clone, Copy)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     enum CaptureCase {
         Good,
         NoFile,
@@ -809,7 +823,7 @@ mod tests {
             ) {
                 "0".repeat(64)
             } else {
-                image_info(out).unwrap().0
+                PNG_SHA256.to_string()
             };
             let mut value = json!({"window_id":7,"owner_pid":42,"image_path":out,
                 "window_frame_points":{"x":if self.capture_frame_mismatch { -10.0 } else { -20.0 },
@@ -835,32 +849,31 @@ mod tests {
             Ok(value)
         }
     }
-    #[test]
-    fn all_window_capture_rejects_omitted_inventory_and_preserves_error() {
-        struct AllFake {
-            inner: Fake,
-            omitted: usize,
-            captures: Cell<u32>,
+    struct AllFake {
+        inner: Fake,
+        omitted: usize,
+        captures: Cell<u32>,
+    }
+    impl Backend for AllFake {
+        fn identity(&self, p: i32) -> Result<Value, String> {
+            self.inner.identity(p)
         }
-        impl Backend for AllFake {
-            fn identity(&self, p: i32) -> Result<Value, String> {
-                self.inner.identity(p)
-            }
-            fn windows(&self, _: Option<i32>) -> Result<Vec<Window>, String> {
-                panic!("onscreen inventory must not be used")
-            }
-            fn all_windows(&self, p: i32) -> Result<(Vec<Window>, usize), String> {
-                Ok((self.inner.windows(Some(p))?, self.omitted))
-            }
-            fn capture(&self, _: Target, _: &Path) -> Result<Value, String> {
-                panic!("onscreen capture must not be used")
-            }
-            fn capture_all(&self, t: Target, p: &Path) -> Result<Value, String> {
-                self.captures.set(self.captures.get() + 1);
-                self.inner.capture(t, p)
-            }
+        fn windows(&self, _: Option<i32>) -> Result<Vec<Window>, String> {
+            panic!("onscreen inventory must not be used")
         }
-        let make = |omitted| AllFake {
+        fn all_windows(&self, p: i32) -> Result<(Vec<Window>, usize), String> {
+            Ok((self.inner.windows(Some(p))?, self.omitted))
+        }
+        fn capture(&self, _: Target, _: &Path) -> Result<Value, String> {
+            panic!("onscreen capture must not be used")
+        }
+        fn capture_all(&self, t: Target, p: &Path) -> Result<Value, String> {
+            self.captures.set(self.captures.get() + 1);
+            self.inner.capture(t, p)
+        }
+    }
+    fn all_fake(omitted: usize) -> AllFake {
+        AllFake {
             inner: Fake {
                 changed: false,
                 process_restarted: false,
@@ -871,9 +884,12 @@ mod tests {
             },
             omitted,
             captures: Cell::new(0),
-        };
+        }
+    }
+    #[test]
+    fn all_window_capture_rejects_omitted_inventory_and_preserves_error() {
         let tmp = TestImage::new();
-        let f = make(1);
+        let f = all_fake(1);
         let result =
             observe_all_with_evidence(&f, Target::new(42, 7).unwrap(), tmp.path()).unwrap();
         assert_eq!(result["status"], "error");
@@ -886,7 +902,7 @@ mod tests {
         assert!(!tmp.path().exists());
         assert!(evidence_path(tmp.path()).unwrap().exists());
         let tmp = TestImage::new();
-        let f = make(0);
+        let f = all_fake(0);
         let view = AllWindowView::new(&f, Target::new(42, 7).unwrap()).unwrap();
         assert!(view.identity(43).is_err());
         assert!(view.windows(Some(43)).is_err());
@@ -894,6 +910,12 @@ mod tests {
             .capture(Target::new(42, 8).unwrap(), tmp.path())
             .is_err());
         assert_eq!(f.captures.get(), 0);
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn all_window_capture_succeeds_with_complete_inventory() {
+        let tmp = TestImage::new();
+        let f = all_fake(0);
         let result =
             observe_all_with_evidence(&f, Target::new(42, 7).unwrap(), tmp.path()).unwrap();
         assert_eq!(result["status"], "captured");
@@ -950,6 +972,7 @@ mod tests {
             assert!(!image.path().exists());
         }
     }
+    #[cfg(target_os = "macos")]
     #[test]
     fn capture_is_unknown_even_when_geometry_matches() {
         let b = Fake {
@@ -1036,6 +1059,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn refuses_dimensions_that_do_not_match_the_decoded_png_and_preserves_evidence() {
         for case in [
@@ -1104,38 +1128,45 @@ mod tests {
         assert_eq!(b.identity_calls.get(), 0);
     }
 
-    #[test]
-    fn records_success_and_changed_process_failure_without_claiming_image() {
-        for restarted in [false, true] {
-            let image = TestImage::new();
-            let b = Fake {
-                changed: false,
-                process_restarted: restarted,
-                capture_frame_mismatch: false,
-                capture_case: CaptureCase::Good,
-                calls: Cell::new(0),
-                identity_calls: Cell::new(0),
-            };
-            let result =
-                observe_with_evidence(&b, Target::new(42, 7).unwrap(), image.path()).unwrap();
-            let saved: Value =
-                serde_json::from_slice(&fs::read(evidence_path(image.path()).unwrap()).unwrap())
-                    .unwrap();
-            assert_eq!(saved, result);
-            assert_eq!(result["action_allowed"], false);
-            assert_eq!(fs::read(image.path()).unwrap(), PNG);
-            if restarted {
-                assert_eq!(result["status"], "error");
-                assert_eq!(result["image_ownership"], "unverified");
-                assert!(result["error"]
-                    .as_str()
-                    .unwrap()
-                    .contains("process identity changed"));
-                assert!(result.get("image_file").is_none());
-            } else {
-                assert_eq!(result["status"], "captured");
-            }
+    fn check_record_without_claiming_image(restarted: bool) {
+        let image = TestImage::new();
+        let b = Fake {
+            changed: false,
+            process_restarted: restarted,
+            capture_frame_mismatch: false,
+            capture_case: CaptureCase::Good,
+            calls: Cell::new(0),
+            identity_calls: Cell::new(0),
+        };
+        let result = observe_with_evidence(&b, Target::new(42, 7).unwrap(), image.path()).unwrap();
+        let saved: Value =
+            serde_json::from_slice(&fs::read(evidence_path(image.path()).unwrap()).unwrap())
+                .unwrap();
+        assert_eq!(saved, result);
+        assert_eq!(result["action_allowed"], false);
+        assert_eq!(fs::read(image.path()).unwrap(), PNG);
+        if restarted {
+            assert_eq!(result["status"], "error");
+            assert_eq!(result["image_ownership"], "unverified");
+            assert!(result["error"]
+                .as_str()
+                .unwrap()
+                .contains("process identity changed"));
+            assert!(result.get("image_file").is_none());
+        } else {
+            assert_eq!(result["status"], "captured");
         }
+    }
+
+    #[test]
+    fn records_changed_process_failure_without_claiming_image() {
+        check_record_without_claiming_image(true);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn records_success_without_claiming_image() {
+        check_record_without_claiming_image(false);
     }
 
     #[test]
@@ -1302,7 +1333,7 @@ mod tests {
             let b = self.before[0].bounds;
             Ok(
                 json!({"window_id":self.capture_window_id, "owner_pid":self.capture_owner_pid,
-                "image_path":out, "image_sha256":image_info(out).unwrap().0,
+                "image_path":out, "image_sha256":PNG_SHA256,
                 "window_frame_points":{"x":b.x,"y":b.y,"width":b.width,"height":b.height},
                 "image_width":1, "image_height":1}),
             )
@@ -1343,6 +1374,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn title_change_does_not_change_identity() {
         let image = TestImage::new();
@@ -1404,6 +1436,7 @@ mod tests {
         assert!(evidence_path(image.path()).unwrap().is_file());
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn sidecar_records_before_and_after_windows() {
         let image = TestImage::new();
@@ -1420,6 +1453,10 @@ mod tests {
         assert_eq!(saved["window_after"]["bounds_points"]["width"], 100.0);
         assert_eq!(saved["action_allowed"], false);
         assert_eq!(saved["decision"], "unknown");
+    }
+
+    #[test]
+    fn sidecar_records_failure_with_evidence_version() {
         let failed = ListFake::new(vec![]);
         let image = TestImage::new();
         let report = observe_with_evidence(&failed, target(), image.path()).unwrap();

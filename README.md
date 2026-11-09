@@ -44,7 +44,7 @@ sh build-ocr.sh
 cargo test --locked
 ```
 
-Swift helper 輸出在 `target/debug/`。建置成功不代表已取得權限。詳見 [docs/BUILD.md](docs/BUILD.md)。
+Swift helper 輸出在 `target/debug/`。建置成功不代表已取得權限。詳見 [docs/BUILD.md](docs/BUILD.md)。CI 範圍見該文件的 CI 一節。
 
 ## 權限
 

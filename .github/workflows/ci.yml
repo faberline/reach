@@ -1,0 +1,29 @@
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+jobs:
+  linux:
+    name: linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy && rustup default stable
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy (lib)
+        run: cargo clippy --locked --lib -- -D warnings
+      - name: Clippy (lib tests)
+        run: cargo clippy --locked --lib --profile test -- -D warnings
+      - name: Test (lib)
+        run: cargo test --locked --lib

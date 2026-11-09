@@ -502,6 +502,7 @@ mod tests {
         ));
     }
 
+    #[cfg(target_os = "macos")]
     fn fitted(i: &CalibrationInput) -> Calibration {
         match calibrate(i) {
             CalibrationOutcome::Fitted(c) => c,

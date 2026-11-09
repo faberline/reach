@@ -26,6 +26,16 @@ cargo test --locked
 
 部分歷史文件原本連結到來源專案的 `benchmark` 或 `screenshots`。這些證據未隨本庫攜帶，文件已改為純文字說明（「原始證據：來源專案 …」）。需保留來源專案或另行整理證據後，才能重現那些紀錄。來源與匯入紀錄見 [IMPORT-PROVENANCE.md](IMPORT-PROVENANCE.md)。
 
+## CI
+
+CI 只跑 Linux（`ubuntu-latest`），沒有 macOS runner（避免付費分鐘數）。目前檢查：`cargo fmt --all -- --check`、lib 的 `cargo clippy -D warnings`（含 `--profile test`）與 `cargo test --locked --lib`。
+
+整合測試（含 `import_hygiene`、`docs_links`、`provenance_manifest`）會連同兩個 bin 一起建置，而 bin 目前無法在非 macOS 編譯，所以要等 #11 完成後才能加入 CI。
+
+需要解碼 PNG 或計算 SHA-256 的 lib 單元測試只在 macOS 編譯（以 `#[cfg(target_os = "macos")]` 標註，不使用 `#[ignore]`），所以 CI 不會執行它們，只在本機 `cargo test --locked` 執行。`src/lib.rs` 內與擷取相關的有 `png_sha256_constant_matches_the_native_decoder`、`capture_is_unknown_even_when_geometry_matches`、`title_change_does_not_change_identity`、`all_window_capture_succeeds_with_complete_inventory`、`records_success_without_claiming_image`、`sidecar_records_before_and_after_windows`、`refuses_dimensions_that_do_not_match_the_decoded_png_and_preserves_evidence`；`src/calibration.rs` 內使用 `fitted` 輔助函式（需要 SHA-256 的 evidence id）的測試也一樣。其餘檢查（視窗或程序身分改變、metadata 不符、證據檔紀錄等）使用固定的測試摘要，會在 CI 執行。
+
+macOS 專屬部分必須在本機執行並把輸出貼在 PR：完整的 `cargo test --locked`、`cargo clippy --locked --all-targets -- -D warnings`，以及 Swift helper 的建置。在本機執行的結果不會被 CI 驗證。
+
 ## 權限與簽章（設計備註，尚未實作）
 
 macOS 的 TCC 權限（Accessibility、Screen Recording、事件送出）綁在 App 的簽章身分上。直接從 terminal 或 agent 的 shell 執行 CLI 時，權限會被算到上層程序（terminal、agent）。ad-hoc 簽章的 App 每次重新建置都會改變 cdhash，使用者必須重新授權，因此**重新建置會掉授權**。未來需要權限的動作應交給有固定 bundle id（建議 `dev.faberline.reach.*`）與穩定簽章的獨立 helper App。三種權限須分開回報：Accessibility、Screen Recording（`CGPreflightScreenCaptureAccess`）、事件送出（`CGPreflightPostEventAccess`）；缺任一項回報 unknown／denied，不得靜默降級。
