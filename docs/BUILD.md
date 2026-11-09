@@ -28,13 +28,20 @@ cargo test --locked
 
 ## CI
 
-CI 只跑 Linux（`ubuntu-latest`），沒有 macOS runner（避免付費分鐘數）。目前檢查：`cargo fmt --all -- --check`、lib 的 `cargo clippy -D warnings`（含 `--profile test`）與 `cargo test --locked --lib`。
+CI 只有一個 workflow（`.github/workflows/ci.yml`，名稱 `ci`），依 aw 的 CI 階段標準分成 `lint → test-linux／test-macos → gate`：
 
-整合測試（含 `import_hygiene`、`docs_links`、`provenance_manifest`）會連同兩個 bin 一起建置，而 bin 目前無法在非 macOS 編譯，所以要等 #11 完成後才能加入 CI。
+- `lint`（`ubuntu-latest`）：只跑 `cargo fmt --all -- --check` 與 `cargo clippy --workspace --all-targets --locked -- -D warnings`。
+- `test-linux`（`ubuntu-latest`）：`cargo test --locked --lib`。
+- `test-macos`（`macos-latest`；本儲存庫是公開的，所以免費）：先以 `sh build-capture.sh` 建置擷取 helper 並執行其 `--self-test`（只用合成 PNG，不擷取螢幕，不需權限），再跑 `cargo test --workspace --locked --no-fail-fast`。
+- `gate`：`if: always()`，等所有 job；只有 `lint` 成功且其他 job 都成功或略過時才通過。之後若加 ruleset，只需要求 `gate`，名稱不可改。
 
-需要解碼 PNG 或計算 SHA-256 的 lib 單元測試只在 macOS 編譯（以 `#[cfg(target_os = "macos")]` 標註，不使用 `#[ignore]`），所以 CI 不會執行它們，只在本機 `cargo test --locked` 執行。`src/lib.rs` 內與擷取相關的有 `png_sha256_constant_matches_the_native_decoder`、`capture_is_unknown_even_when_geometry_matches`、`title_change_does_not_change_identity`、`all_window_capture_succeeds_with_complete_inventory`、`records_success_without_claiming_image`、`sidecar_records_before_and_after_windows`、`refuses_dimensions_that_do_not_match_the_decoded_png_and_preserves_evidence`；`src/calibration.rs` 內使用 `fitted` 輔助函式（需要 SHA-256 的 evidence id）的測試也一樣。其餘檢查（視窗或程序身分改變、metadata 不符、證據檔紀錄等）使用固定的測試摘要，會在 CI 執行。
+`test-linux` 目前只跑 lib；整合測試（含 `import_hygiene`、`docs_links`、`provenance_manifest`）與兩個 bin 的測試只由 `test-macos` 執行，等 #11 完成後再評估是否搬到 Linux。`lint` 在 Linux 對整個 workspace 做 clippy，所以 bin 在 Linux 至少通過型別檢查。
 
-macOS 專屬部分必須在本機執行並把輸出貼在 PR：完整的 `cargo test --locked`、`cargo clippy --locked --all-targets -- -D warnings`，以及 Swift helper 的建置。在本機執行的結果不會被 CI 驗證。
+需要螢幕錄製、輔助使用權限或 window server 的測試標 `#[ignore = "<原因>"]`，不在 CI 執行，只在已授權的本機以 `cargo test --locked -- --ignored` 執行。
+
+需要解碼 PNG 或計算 SHA-256 的 lib 單元測試只在 macOS 編譯（以 `#[cfg(target_os = "macos")]` 標註，不使用 `#[ignore]`），所以 `test-linux` 不會執行它們（`test-macos` 會）。`src/lib.rs` 內與擷取相關的有 `png_sha256_constant_matches_the_native_decoder`、`capture_is_unknown_even_when_geometry_matches`、`title_change_does_not_change_identity`、`all_window_capture_succeeds_with_complete_inventory`、`records_success_without_claiming_image`、`sidecar_records_before_and_after_windows`、`refuses_dimensions_that_do_not_match_the_decoded_png_and_preserves_evidence`；`src/calibration.rs` 內使用 `fitted` 輔助函式（需要 SHA-256 的 evidence id）的測試也一樣。其餘檢查（視窗或程序身分改變、metadata 不符、證據檔紀錄等）使用固定的測試摘要，會在 CI 執行。
+
+需要權限的部分（標 `#[ignore]` 的測試）必須在已授權的本機以 `cargo test --locked -- --ignored` 執行並把輸出貼在 PR；CI 不驗證它們。
 
 ## 權限與簽章（設計備註，尚未實作）
 

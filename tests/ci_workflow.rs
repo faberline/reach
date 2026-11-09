@@ -1,4 +1,5 @@
-//! Offline checks of the Linux-only CI workflow. They read files only.
+//! Offline checks of the CI workflow contract (aw docs/standards/ci.md).
+//! They read files only.
 use std::{fs, path::PathBuf};
 
 fn root() -> PathBuf {
@@ -10,63 +11,267 @@ fn workflow() -> String {
         .expect(".github/workflows/ci.yml must exist")
 }
 
+/// Top-level job ids: lines indented by two spaces that end with `:`.
+fn job_ids(text: &str) -> Vec<String> {
+    let mut in_jobs = false;
+    let mut ids = Vec::new();
+    for line in text.lines() {
+        if line.starts_with("jobs:") {
+            in_jobs = true;
+            continue;
+        }
+        if !in_jobs {
+            continue;
+        }
+        if !line.is_empty() && !line.starts_with(' ') && !line.starts_with('#') {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix("  ") {
+            if !rest.starts_with(' ') && rest.ends_with(':') {
+                ids.push(rest.trim_end_matches(':').to_string());
+            }
+        }
+    }
+    ids
+}
+
+/// The text of one job, from its id line up to the next job id line.
+fn job_block(text: &str, id: &str) -> String {
+    let header = format!("  {id}:");
+    let mut out = String::new();
+    let mut inside = false;
+    for line in text.lines() {
+        if line == header {
+            inside = true;
+            continue;
+        }
+        if inside {
+            let is_next_job = line.starts_with("  ")
+                && !line.starts_with("   ")
+                && line.trim_end().ends_with(':')
+                && !line.trim().is_empty();
+            if is_next_job {
+                break;
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    assert!(inside, "job {id} not found");
+    out
+}
+
 #[test]
-fn workflow_is_linux_only_and_unprivileged() {
-    let text = workflow().to_lowercase();
+fn workflow_has_fixed_name_and_triggers() {
+    let text = workflow();
     for needle in [
-        "runs-on: ubuntu-latest",
+        "name: ci\n",
+        "pull_request:",
         "permissions:",
         "contents: read",
-        "pull_request:",
     ] {
-        assert!(text.contains(needle), "ci.yml must contain {needle}");
+        assert!(text.contains(needle), "ci.yml must contain {needle:?}");
     }
+    let lower = text.to_lowercase();
     for forbidden in [
-        "macos",
-        "windows",
+        concat!("pull_request", "_target"),
+        "contents: write",
+        "write-all",
         "self-hosted",
         concat!("secrets", "."),
-        concat!("pull_request", "_target"),
-        "write-all",
-        "contents: write",
     ] {
         assert!(
-            !text.contains(forbidden),
+            !lower.contains(forbidden),
             "ci.yml must not contain {forbidden}"
         );
     }
 }
 
 #[test]
-fn workflow_runs_phase_one_checks() {
-    let text = workflow();
-    for command in [
-        "cargo fmt --all -- --check",
-        "cargo clippy --locked --lib -- -D warnings",
-        "cargo clippy --locked --lib --profile test -- -D warnings",
-        "cargo test --locked --lib",
-    ] {
-        assert!(text.contains(command), "ci.yml must run {command}");
+fn job_ids_follow_the_stages() {
+    let ids = job_ids(&workflow());
+    assert!(ids.iter().any(|i| i == "lint"), "missing lint job: {ids:?}");
+    assert!(ids.iter().any(|i| i == "gate"), "missing gate job: {ids:?}");
+    assert!(
+        ids.iter().any(|i| i.starts_with("test-")),
+        "missing test-* job: {ids:?}"
+    );
+    for id in &ids {
+        assert!(
+            id == "lint" || id == "gate" || id.starts_with("test-") || id.starts_with("e2e-"),
+            "job id {id} is not a CI stage"
+        );
     }
 }
 
 #[test]
-fn workflow_only_uses_first_party_actions() {
+fn lint_runs_exactly_the_fixed_commands() {
     let text = workflow();
-    let uses = text
+    let block = job_block(&text, "lint");
+    let runs = block
         .lines()
         .filter_map(|l| {
             l.trim()
-                .strip_prefix("- uses:")
-                .or_else(|| l.trim().strip_prefix("uses:"))
+                .strip_prefix("run:")
+                .or_else(|| l.trim().strip_prefix("- run:"))
         })
         .map(str::trim)
         .collect::<Vec<_>>();
-    assert!(!uses.is_empty(), "expected at least one action");
-    for action in uses {
+    assert_eq!(
+        runs,
+        [
+            "cargo fmt --all -- --check",
+            "cargo clippy --workspace --all-targets --locked -- -D warnings",
+        ],
+        "lint must run exactly the two fixed commands"
+    );
+}
+
+#[test]
+fn later_stages_chain_and_gate_collects_all() {
+    let text = workflow();
+    let ids = job_ids(&text);
+    let tests = ids
+        .iter()
+        .filter(|i| i.starts_with("test-"))
+        .collect::<Vec<_>>();
+    for id in &tests {
+        let block = job_block(&text, id);
         assert!(
-            action.starts_with("actions/"),
-            "third-party action: {action}"
+            block.contains("needs: [lint]"),
+            "{id} must have `needs: [lint]`"
+        );
+    }
+    for id in ids.iter().filter(|i| i.starts_with("e2e-")) {
+        let block = job_block(&text, id);
+        assert!(
+            block.contains("needs: [test-"),
+            "{id} must need the test jobs"
+        );
+    }
+    let gate = job_block(&text, "gate");
+    assert!(
+        gate.lines().any(|l| l == "    if: always()"),
+        "gate must run `if: always()` at job level"
+    );
+    for check in [
+        r#"jq -e '.lint.result == "success"'"#,
+        r#"jq -e 'all(.[]; .result == "success" or .result == "skipped")'"#,
+    ] {
+        assert!(gate.contains(check), "gate must run {check}");
+    }
+    assert!(
+        job_block(&text, "test-linux").contains("cargo test --locked --lib"),
+        "test-linux must keep running the lib tests"
+    );
+    let needs = gate
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("needs:"))
+        .expect("gate must have needs");
+    for id in ids.iter().filter(|i| *i != "gate") {
+        assert!(
+            needs
+                .split(|c: char| !(c.is_alphanumeric() || c == '-'))
+                .any(|w| w == id),
+            "gate must need {id}: {needs}"
+        );
+    }
+}
+
+#[test]
+fn actions_are_pinned_to_full_commit_sha() {
+    let text = workflow();
+    let mut count = 0;
+    for line in text.lines() {
+        let t = line.trim();
+        let Some(rest) = t
+            .strip_prefix("- uses:")
+            .or_else(|| t.strip_prefix("uses:"))
+        else {
+            continue;
+        };
+        count += 1;
+        let (action, comment) = rest.split_once('#').unwrap_or((rest, ""));
+        assert!(!comment.trim().is_empty(), "missing version comment: {t}");
+        let (name, sha) = action
+            .trim()
+            .split_once('@')
+            .expect("action must have @ref");
+        assert!(name.contains('/'), "bad action name: {t}");
+        assert!(
+            sha.len() == 40 && sha.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')),
+            "action must be pinned to a full SHA: {t}"
+        );
+    }
+    assert!(count > 0, "expected at least one action");
+}
+
+#[test]
+fn cargo_commands_are_locked() {
+    let text = workflow();
+    let mut count = 0;
+    for line in text.lines() {
+        // Single-line `run: cargo …` values and lines inside `run: |` blocks.
+        let t = line.trim();
+        let cmd = t
+            .strip_prefix("- run:")
+            .or_else(|| t.strip_prefix("run:"))
+            .unwrap_or(t)
+            .trim();
+        if cmd.starts_with("cargo ") && !cmd.starts_with("cargo fmt") {
+            count += 1;
+            assert!(cmd.contains("--locked"), "cargo must use --locked: {cmd}");
+        }
+    }
+    assert!(count > 0, "expected cargo commands");
+}
+
+/// A plain (unquoted, non-block) `run:` value that contains `: ` or ` #` is
+/// not valid YAML, and GitHub then creates no checks at all.
+#[test]
+fn run_values_are_valid_yaml_scalars() {
+    let text = workflow();
+    let mut count = 0;
+    for line in text.lines() {
+        let t = line.trim();
+        let Some(value) = t.strip_prefix("- run:").or_else(|| t.strip_prefix("run:")) else {
+            continue;
+        };
+        count += 1;
+        let value = value.trim();
+        if value.starts_with(['|', '>', '"', '\'']) {
+            continue;
+        }
+        assert!(
+            !value.contains(": ") && !value.contains(" #"),
+            "plain run value is not valid YAML, use `run: |`: {t}"
+        );
+    }
+    assert!(count > 0, "expected run steps");
+}
+
+#[test]
+fn concurrency_cancels_only_pull_requests() {
+    let text = workflow();
+    assert!(
+        text.contains("cancel-in-progress: ${{ github.event_name == 'pull_request' }}"),
+        "concurrency must cancel only pull request runs"
+    );
+}
+
+#[test]
+fn ci_does_not_read_issue_context() {
+    let text = workflow().to_lowercase();
+    for forbidden in [
+        "github.event.pull_request.body",
+        "github.event.pull_request.title",
+        "github.event.pull_request.labels",
+        "github.event.issue",
+        "github.event.comment",
+    ] {
+        assert!(
+            !text.contains(forbidden),
+            "ci.yml must not read {forbidden}"
         );
     }
 }
@@ -74,7 +279,7 @@ fn workflow_only_uses_first_party_actions() {
 #[test]
 fn build_doc_states_ci_scope() {
     let text = fs::read_to_string(root().join("docs/BUILD.md")).expect("docs/BUILD.md");
-    for needle in ["## CI", "ubuntu-latest", "在本機執行", "#11"] {
+    for needle in ["## CI", "ubuntu-latest", "macos-latest", "gate", "#[ignore"] {
         assert!(text.contains(needle), "docs/BUILD.md must mention {needle}");
     }
 }
