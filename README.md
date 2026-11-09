@@ -26,9 +26,9 @@ printf '%s\n' '{"id":"check","method":"describe"}' | target/debug/cu-agent
 
 目前只支援 macOS，不包含其他平台的空殼。邊界如下：
 
-- 平台相關（macOS）：`src/macos.rs`、根目錄的 `*.swift` helper 與 `build-*.sh`（視窗、截圖、無障礙、輸入、權限）。
-- 預期與平台無關：請求／回應合約、目標身分、證據與錯誤，以及 `cu-agent` CLI（`src/strict_json.rs`、`src/simulate.rs`、`src/input_guard.rs`、`src/virtual_input.rs`、`src/capture_geometry.rs`、`src/ax_cg.rs`、`src/joint_observation.rs`、`src/display_inventory.rs`、`src/bounded_process.rs`、`src/stream_status.rs`）。
-- 這些模組能否在非 macOS 編譯尚未驗證。抽出平台層（trait／port 加 `macos` adapter）由 issue #7 處理。
+- 平台相關（macOS）：`src/platform/macos/`（`platform::macos`）、根目錄的 `*.swift` helper 與 `build-*.sh`（視窗、截圖、無障礙、輸入、權限）。
+- 預期與平台無關：請求／回應合約、目標身分、證據與錯誤，以及 `cu-agent` CLI（`src/strict_json.rs`、`src/simulate.rs`、`src/input_guard.rs`、`src/virtual_input.rs`、`src/capture_geometry.rs`、`src/ax_cg.rs`、`src/joint_observation.rs`、`src/display_inventory.rs`、`src/bounded_process.rs`）。
+- 平台層已抽出：`Backend` trait 在 crate 根，macOS adapter 在 `src/platform/macos/`。lib 已在 Linux target 做 `cargo check` 與 clippy，兩個 bin 尚不行（issue #11）。細節見 [docs/PLATFORM.md](docs/PLATFORM.md)。
 
 ## 建置需求
 
@@ -59,6 +59,7 @@ Swift helper 輸出在 `target/debug/`。建置成功不代表已取得權限。
 - [docs/AGENT-CLI.md](docs/AGENT-CLI.md)：JSON CLI
 - [docs/CAPABILITIES.md](docs/CAPABILITIES.md)：現有能力與限制
 - [docs/BUILD.md](docs/BUILD.md)：獨立建置、權限與簽章
+- [docs/PLATFORM.md](docs/PLATFORM.md)：平台邊界與新增平台的步驟
 - [docs/VIRTUAL-INPUT.md](docs/VIRTUAL-INPUT.md)：離線虛擬輸入
 - [docs/BACKGROUND-INPUT.md](docs/BACKGROUND-INPUT.md)：背景輸入評估（研究，不是驗證）
 - [docs/ISOLATED-SESSION.md](docs/ISOLATED-SESSION.md)、[docs/ISOLATION-OBSERVATION.md](docs/ISOLATION-OBSERVATION.md)、[docs/JOINT-OBSERVATION.md](docs/JOINT-OBSERVATION.md)、[docs/OCR.md](docs/OCR.md)：各項觀察與研究

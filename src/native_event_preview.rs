@@ -16,9 +16,11 @@ impl Preview {
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only used by the macOS sampler and tests
 fn supported_modifier(code: u16) -> bool {
     matches!(code, 54..=56 | 58..=62)
 }
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only used by the macOS sampler and tests
 fn modifier_flags(bits: [u64; 2]) -> Result<u64, &'static str> {
     if [57, 63].iter().any(|code| bits[0] & (1u64 << code) != 0) {
         return Err("caps lock and fn are unsupported");
@@ -36,7 +38,9 @@ fn modifier_flags(bits: [u64; 2]) -> Result<u64, &'static str> {
     }
     Ok(flags)
 }
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only used by the macOS sampler and tests
 type EventSpec = Result<(u32, u32, Option<(u16, bool)>, u64), &'static str>;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only used by the macOS sampler and tests
 fn spec(plan: &PlannedEvent, global: (f64, f64)) -> EventSpec {
     if !global.0.is_finite() || !global.1.is_finite() {
         return Err("non-finite synthetic point");

@@ -1,9 +1,8 @@
 //! Read-only Core Graphics display inventory. This does not calibrate input.
 use serde_json::{json, Value};
-use std::{
-    collections::HashSet,
-    time::{Instant, SystemTime, UNIX_EPOCH},
-};
+use std::collections::HashSet;
+#[cfg(target_os = "macos")]
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq)]
 struct Display {
@@ -18,6 +17,7 @@ struct Display {
     mirrors: u32,
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only used by the macOS sampler and tests
 fn validate(main: u32, displays: &[Display]) -> Result<(), &'static str> {
     if main == 0 || displays.is_empty() || displays.len() > 32 {
         return Err("invalid_display_count_or_main");
@@ -48,6 +48,7 @@ fn validate(main: u32, displays: &[Display]) -> Result<(), &'static str> {
     Ok(())
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only used by the macOS sampler and tests
 fn compare(
     main_before: u32,
     before: &[Display],
