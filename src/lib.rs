@@ -27,6 +27,7 @@ use std::{
 use std::os::unix::fs::OpenOptionsExt;
 
 pub mod ax_cg;
+pub mod calibration;
 pub mod capture_geometry;
 pub mod display_inventory;
 pub mod input_guard;

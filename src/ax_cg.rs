@@ -9,7 +9,7 @@ use std::{
 };
 
 const MAX_SCAN_TIME: Duration = Duration::from_secs(3);
-const MAX_CALIBRATION_AGE: Duration = Duration::from_secs(60);
+pub const MAX_CALIBRATION_AGE: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProcessIdentity {

@@ -35,3 +35,5 @@
 | 取樣呼叫失敗（AX 呼叫失敗時 `failed_stage=accessibility`） | `reason=observation_failed`、`error`、`failed_stage` | `evidence` 內已取得的 `cg_before`、`display_before`、`process_identity.before` 等；沒有 `binding`、`ax_windows`、`geometry_hint` |
 
 `raw_exact_matches` 只在程序身分、快照與每個 AX 視窗都通過驗證時才出現，此時 `candidate_count` 可為 0、1 或更多；否則 `geometry_hint.status` 為 `unknown`。重複候選只列出、不解析；`ax_paths` 與座標是未校準的原始資料，不可用於操作。`ax_cg::match_candidate` 在有校準時對同樣的缺陷回報 `ax_snapshot_incomplete_or_unsafe`、`ax_window_incomplete_or_invalid`、`cg_target_title_missing` 或 `multiple_exact_ax_candidates`（`Ambiguous`），也一律 `action_allowed=false`。
+
+座標校準的離線擬合見 [CALIBRATION.md](CALIBRATION.md)；目前 `live_ax_cg::observe` 仍不帶校準。
