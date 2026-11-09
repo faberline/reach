@@ -4,7 +4,7 @@ Reach 的初始程式與文件來自一個**不是 git** 的既有目錄（沒�
 
 ## 來源
 
-- 來源目錄：`/Users/chrischeng/Desktop/auto-summoners-war/computer-use`（亦可由 `/Users/chrischeng/auto-summoners-war/computer-use` 存取，為指向同一處的符號連結）。這是同一台 Mac 上另一個專案（遊戲專案）內的通用層目錄。
+- 來源：作者 Mac 上另一個本機、非公開專案內的通用層目錄（不是 git 倉庫）。本庫不記錄它的路徑或名稱。
 - 複製時間：2026-11-09 16:38:11 CST（Asia/Taipei），即 2026-11-09 08:38:11 UTC。
 - 來源最新 mtime：2026-11-09 16:06:54 CST（`BACKGROUND-INPUT.md`），複製時已超過 30 分鐘沒有變動；複製前後各列一次來源檔案修改時間，兩次一致（複製期間來源未變動）。
 - 複製命令：`rsync -a --exclude target/ --exclude .DS_Store <來源>/ <暫存目錄>/`，再依下表放入本庫。`-a` 保留檔案修改時間。
@@ -13,7 +13,7 @@ Reach 的初始程式與文件來自一個**不是 git** 的既有目錄（沒�
 ## 排除項目
 
 - `target/`（建置產物，約 712 MB）、`.DS_Store`。
-- 來源上層目錄（遊戲專案）的一切：`screenshots/`、`benchmark/`、`dataset/`、`observer/`、`classifier-v2/`、`game-bridge/`、`summoners-bot/`、`AGENTS.md`、`KNOWLEDGE.md`、`monster-rules.md` 等。其中遊戲帳號、素材、私人截圖與遊戲規則不屬於 Reach。
+- 來源所在專案的其餘內容（截圖、評測、資料集、帳號、素材與規則文件等）一律未匯入，也不屬於 Reach。
 
 ## 原始歷史證據
 
