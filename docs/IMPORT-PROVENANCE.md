@@ -79,14 +79,14 @@ Reach 的初始程式與文件來自一個**不是 git** 的既有目錄（沒�
 | 43ff3e7c17bf5459e3e13983181905ae86d6abad53d4a0810c2f59cb74801039 | `src/lib.rs` | `src/lib.rs` | modified |
 | 7bc8d8205c674b0ac44a6afe281aab1f3171200a9cb71aa03b60e3b7c1317cbb | `src/live_ax_cg.rs` | `src/live_ax_cg.rs` | modified |
 | 40296aac6163ff217fdcc5337c35a0fa8949939aa29f19e56e78d1d8f64121b1 | `src/macos.rs` | `src/platform/macos/windows.rs` | modified |
-| ce4d16e06829dc75874ac698e9e1e80e347e75096eceaf325735edfabbbe44e1 | `src/main.rs` | `src/main.rs` | copied |
+| ce4d16e06829dc75874ac698e9e1e80e347e75096eceaf325735edfabbbe44e1 | `src/main.rs` | `src/main.rs` | modified |
 | e6325b032c065a8d2f1e104d6e57b664aea6ed55bf72fda33b132b2e6d34f68f | `src/native_event_preview.rs` | `src/native_event_preview.rs` | modified |
 | cb26427812164810faacc14771fe22084ff8a741823bf14e8a62ee28c2d1abfb | `src/simulate.rs` | `src/simulate.rs` | modified |
 | 7c805e6cefe3cb72a7bdd7c7e8ef00c7504d51f093043b48c779b1879a18be08 | `src/stream_image.rs` | `src/platform/macos/stream_image.rs` | modified |
 | 32843d9ab78049dc99fd9dae151a68557e033fc1c72e9f6d292bb68adaa6be5d | `src/stream_status.rs` | `src/platform/macos/stream_status.rs` | modified |
 | b9302873204343ee6182c71ff1371a9add937edffcf182944c15af60eec832af | `src/strict_json.rs` | `src/strict_json.rs` | copied |
 | 17bdf201d9aa7f81ee5fee63036872bdd4b9a1541390d4b9f9d2404f043a0e6d | `src/virtual_input.rs` | `src/virtual_input.rs` | copied |
-| d8182914dc313dcc97393e86cae8336e75ac66d0a4e29401abf9d1abe645b446 | `src/bin/cu-agent.rs` | `src/bin/cu-agent.rs` | modified |
+| d8182914dc313dcc97393e86cae8336e75ac66d0a4e29401abf9d1abe645b446 | `src/bin/cu-agent.rs` | `src/bin/cu-agent/app.rs` | modified |
 | c396a3204e48789ec2b35c35c42d2910ee43eb3ef1b5e1b88ca045d168006cd1 | `src/bin/cu-focus-watch.rs` | `src/bin/cu-focus-watch.rs` | modified |
 | 57053fae057ae59aed2654644e0de8c369baf302f50da0ce4e5feb5184e864b7 | `src/bin/cu-headless-check.rs` | `src/bin/cu-headless-check.rs` | modified |
 | 39cce12c95706b474edc70265849747b8fa8a2b0832c8fd1b958f7e32e22f025 | `src/bin/cu-hidden-appkit-check.rs` | `src/bin/cu-hidden-appkit-check.rs` | modified |

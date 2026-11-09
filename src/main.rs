@@ -1,9 +1,21 @@
-use mac_computer_use::{
-    capabilities, observe_with_evidence, unsupported_action, Backend, MacBackend, Target,
-};
+use mac_computer_use::{capabilities, unsupported_action};
+#[cfg(target_os = "macos")]
+use mac_computer_use::{observe_with_evidence, Backend, MacBackend, Target};
 use serde_json::json;
-use std::{env, path::Path, process::ExitCode};
+#[cfg(target_os = "macos")]
+use std::path::Path;
+use std::{env, process::ExitCode};
 
+#[cfg(not(target_os = "macos"))]
+fn run(args: &[String]) -> Result<serde_json::Value, String> {
+    match args {
+        [cmd] if cmd == "capabilities" => Ok(capabilities()),
+        [cmd] if cmd == "action" => Ok(unsupported_action()),
+        _ => Err("unsupported platform: only macOS is supported".into()),
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn run(args: &[String]) -> Result<serde_json::Value, String> {
     if matches!(args, [cmd] if cmd == "capabilities") {
         return Ok(capabilities());

@@ -28,7 +28,7 @@ printf '%s\n' '{"id":"check","method":"describe"}' | target/debug/cu-agent
 
 - 平台相關（macOS）：`src/platform/macos/`（`platform::macos`）、根目錄的 `*.swift` helper 與 `build-*.sh`（視窗、截圖、無障礙、輸入、權限）。
 - 預期與平台無關：請求／回應合約、目標身分、證據與錯誤，以及 `cu-agent` CLI（`src/strict_json.rs`、`src/simulate.rs`、`src/input_guard.rs`、`src/virtual_input.rs`、`src/capture_geometry.rs`、`src/ax_cg.rs`、`src/joint_observation.rs`、`src/display_inventory.rs`、`src/bounded_process.rs`）。
-- 平台層已抽出：`Backend` trait 在 crate 根，macOS adapter 在 `src/platform/macos/`。lib 已在 Linux target 做 `cargo check` 與 clippy，兩個 bin 尚不行（issue #11）。細節見 [docs/PLATFORM.md](docs/PLATFORM.md)。
+- 平台層已抽出：`Backend` trait 在 crate 根，macOS adapter 在 `src/platform/macos/`。lib 與全部 bin 都已在 Linux target 做 `cargo check` 與 clippy；`mac-computer-use` 與 `cu-agent` 在非 macOS 執行時只回報不支援。細節見 [docs/PLATFORM.md](docs/PLATFORM.md)。
 
 ## 建置需求
 
