@@ -580,6 +580,48 @@ mod tests {
         assert_eq!(f.result(), MatchResult::Ambiguous("overlapping_window"));
     }
     #[test]
+    fn incomplete_ax_inputs_report_specific_unknown_reasons() {
+        const UNSAFE: &str = "ax_snapshot_incomplete_or_unsafe";
+        const INVALID: &str = "ax_window_incomplete_or_invalid";
+        type Change = Box<dyn Fn(&mut Fixture)>;
+        let cases: Vec<(&str, Change)> = vec![
+            ("status", Box::new(|f| f.ax.status_ok = false)),
+            ("scope", Box::new(|f| f.ax.process_window_scope = false)),
+            (
+                "role",
+                Box::new(|f| f.ax.windows[0].role = Some("AXButton".into())),
+            ),
+            ("role none", Box::new(|f| f.ax.windows[0].role = None)),
+            (
+                "role truncated",
+                Box::new(|f| f.ax.windows[0].role_truncated = true),
+            ),
+            (
+                "blank title",
+                Box::new(|f| f.ax.windows[0].title = Some("  ".into())),
+            ),
+            ("path", Box::new(|f| f.ax.windows[0].path = vec![1])),
+        ];
+        for (name, change) in cases {
+            let mut f = Fixture::new();
+            change(&mut f);
+            let result = f.result();
+            let expected = if matches!(name, "status" | "scope") {
+                MatchResult::Unknown(UNSAFE)
+            } else {
+                MatchResult::Unknown(INVALID)
+            };
+            assert_eq!(result, expected, "{name}");
+            assert!(!result.action_allowed(), "{name}");
+        }
+        let mut f = Fixture::new();
+        f.before.windows[0].title = None;
+        f.after.windows[0].title = None;
+        let result = f.result();
+        assert_eq!(result, MatchResult::Unknown("cg_target_title_missing"));
+        assert!(!result.action_allowed());
+    }
+    #[test]
     fn duplicate_ids_and_bad_rectangles_fail_closed() {
         let mut f = Fixture::new();
         f.before.windows.push(f.before.windows[0].clone());

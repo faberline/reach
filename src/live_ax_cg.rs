@@ -415,6 +415,7 @@ mod tests {
         ax_fails: bool,
         identity_delay_ms: u64,
         display_mode: u8,
+        ax_override: Option<Value>,
     }
     impl Backend for Fake {
         fn display_inventory(&self) -> Result<Value, String> {
@@ -465,6 +466,9 @@ mod tests {
             self.calls.borrow_mut().push("ax");
             if self.ax_fails {
                 return Err("unavailable".into());
+            }
+            if let Some(v) = &self.ax_override {
+                return Ok(v.clone());
             }
             Ok(
                 json!({"status":"ok","pid":pid,"process_start_source":"kernel_sysctl_kern_proc","process_start_unix_seconds":123.0,"executable":"/App","bundle_id":"test","scope":"process_ax_windows","cg_window_binding":"unverified","action_allowed":false,"truncated":false,"window_count_reported":1,"windows":[{"owner_pid":42,"path":[0],"role":"AXWindow","title":"Test","frame":{"x":0,"y":0,"width":100,"height":80}}]}),
@@ -539,6 +543,7 @@ mod tests {
             ax_fails: false,
             identity_delay_ms: 0,
             display_mode: 0,
+            ax_override: None,
         };
         let v = observe(&b, Target::new(42, 7).unwrap());
         assert_eq!(
@@ -564,6 +569,7 @@ mod tests {
             ax_fails: false,
             identity_delay_ms: 0,
             display_mode: 0,
+            ax_override: None,
         };
         let v = observe(&b, Target::new(42, 7).unwrap());
         assert!(v["findings"]
@@ -585,6 +591,7 @@ mod tests {
             ax_fails: true,
             identity_delay_ms: 0,
             display_mode: 0,
+            ax_override: None,
         };
         let v = observe(&b, Target::new(42, 7).unwrap());
         assert_eq!(v["failed_stage"], "accessibility");
@@ -596,6 +603,14 @@ mod tests {
         assert_eq!(*b.calls.borrow(), vec!["identity", "display", "cg", "ax"]);
         assert!(v["evidence"]["display_before"].is_object());
         assert!(v["evidence"]["display_after"].is_null());
+        assert_eq!(v["evidence"]["cg_before"]["count"], 1);
+        assert_eq!(
+            v["evidence"]["cg_before"]["target"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -606,6 +621,7 @@ mod tests {
             ax_fails: false,
             identity_delay_ms: 30,
             display_mode: 0,
+            ax_override: None,
         };
         let v = observe(&b, Target::new(42, 7).unwrap());
         let total = v["evidence"]["total_elapsed_ms"].as_u64().unwrap();
@@ -634,6 +650,7 @@ mod tests {
                 ax_fails: false,
                 identity_delay_ms: 0,
                 display_mode: mode,
+                ax_override: None,
             };
             let v = observe(&b, Target::new(42, 7).unwrap());
             assert_eq!(v["status"], "unknown");
@@ -687,5 +704,169 @@ mod tests {
                 .is_array());
             }
         }
+    }
+
+    fn good_ax() -> Value {
+        json!({"status":"ok","pid":42,"process_start_source":"kernel_sysctl_kern_proc","process_start_unix_seconds":123.0,
+            "executable":"/App","bundle_id":"test","scope":"process_ax_windows","cg_window_binding":"unverified",
+            "action_allowed":false,"truncated":false,"window_count_reported":1,
+            "windows":[{"owner_pid":42,"path":[0],"role":"AXWindow","title":"Test","frame":{"x":0,"y":0,"width":100,"height":80}}]})
+    }
+    fn observe_with_ax(ax: Value) -> Value {
+        let b = Fake {
+            calls: RefCell::new(vec![]),
+            changed: false,
+            ax_fails: false,
+            identity_delay_ms: 0,
+            display_mode: 0,
+            ax_override: Some(ax),
+        };
+        observe(&b, Target::new(42, 7).unwrap())
+    }
+    /// Every incomplete AX result stays unknown, never authorizes input and keeps CG evidence.
+    fn assert_unknown_and_safe(v: &Value) {
+        assert_eq!(v["status"], "unknown");
+        assert_eq!(v["action_allowed"], false);
+        assert_eq!(v["binding"], "unverified");
+        assert_eq!(v["geometry_hint"]["action_allowed"], false);
+        assert_eq!(v["cg_before_target"].as_array().unwrap().len(), 1);
+        assert_eq!(v["evidence"]["process_identity"]["before"]["pid"], 42);
+        for forbidden in ["ax_path", "click", "target_point"] {
+            assert!(
+                v.get(forbidden).is_none(),
+                "{forbidden} must not be present"
+            );
+        }
+    }
+    fn has_finding(v: &Value, name: &str) -> bool {
+        v["findings"].as_array().unwrap().iter().any(|x| x == name)
+    }
+
+    #[test]
+    fn ax_truncated_keeps_windows_and_flags_unsafe() {
+        let mut ax = good_ax();
+        ax["truncated"] = true.into();
+        let v = observe_with_ax(ax);
+        assert_unknown_and_safe(&v);
+        assert!(has_finding(&v, "ax_snapshot_incomplete_or_unsafe"));
+        assert_eq!(v["ax_windows"].as_array().unwrap().len(), 1);
+        assert_eq!(v["ax_windows"][0]["title"], "Test");
+        assert_eq!(v["evidence"]["ax_windows"]["truncated"], true);
+        assert_eq!(v["geometry_hint"]["status"], "unknown");
+    }
+    #[test]
+    fn ax_error_status_without_windows_keeps_other_evidence() {
+        let ax = json!({"status":"error","scope":"process_ax_windows","truncated":false,
+            "action_allowed":false,"window_count_reported":0});
+        let v = observe_with_ax(ax);
+        assert_unknown_and_safe(&v);
+        assert!(has_finding(&v, "ax_snapshot_incomplete_or_unsafe"));
+        assert!(has_finding(&v, "process_identity_unverified_or_changed"));
+        assert!(v["ax_windows"].as_array().unwrap().is_empty());
+        assert_eq!(v["evidence"]["cg_before"]["count"], 1);
+        assert_eq!(v["evidence"]["ax_windows"]["status"], "error");
+    }
+    #[test]
+    fn ax_count_mismatch_is_flagged() {
+        let mut ax = good_ax();
+        ax["window_count_reported"] = 2.into();
+        let v = observe_with_ax(ax);
+        assert_unknown_and_safe(&v);
+        assert!(has_finding(&v, "ax_snapshot_incomplete_or_unsafe"));
+        assert_eq!(v["ax_window_count_reported"], 2);
+        assert_eq!(v["ax_windows"].as_array().unwrap().len(), 1);
+    }
+    #[test]
+    fn ax_wrong_scope_is_flagged() {
+        let mut ax = good_ax();
+        ax["scope"] = "application_tree".into();
+        let v = observe_with_ax(ax);
+        assert_unknown_and_safe(&v);
+        assert!(has_finding(&v, "ax_snapshot_incomplete_or_unsafe"));
+    }
+    #[test]
+    fn ax_missing_title_frame_role_keep_remaining_fields() {
+        let frame = json!({"x":0,"y":0,"width":100,"height":80});
+        let cases = [
+            (
+                "missing title",
+                json!({"owner_pid":42,"path":[0],"role":"AXWindow","frame":frame}),
+            ),
+            (
+                "null frame",
+                json!({"owner_pid":42,"path":[0],"role":"AXWindow","title":"B","frame":null}),
+            ),
+            (
+                "wrong role",
+                json!({"owner_pid":42,"path":[0],"role":"AXButton","title":"C","frame":frame}),
+            ),
+        ];
+        for (name, window) in cases {
+            let mut ax = good_ax();
+            ax["windows"] = json!([window.clone()]);
+            let v = observe_with_ax(ax);
+            assert_unknown_and_safe(&v);
+            assert!(has_finding(&v, "ax_window_fields_unverified"), "{name}");
+            assert_eq!(v["ax_windows"].as_array().unwrap().len(), 1, "{name}");
+            assert_eq!(v["ax_windows"][0]["title"], window["title"], "{name}");
+            assert_eq!(v["ax_windows"][0]["role"], window["role"], "{name}");
+            assert_eq!(
+                v["ax_field_diagnostics"]["status"], "uncalibrated_diagnostic",
+                "{name}"
+            );
+            let missing_title = i64::from(name == "missing title");
+            assert_eq!(
+                v["ax_field_diagnostics"]["missing_or_truncated_title_count"], missing_title,
+                "{name}"
+            );
+        }
+    }
+    #[test]
+    fn ax_truncated_title_and_role_flags_are_preserved() {
+        let mut ax = good_ax();
+        ax["windows"][0]["title_truncated"] = true.into();
+        ax["windows"][0]["role_truncated"] = true.into();
+        let v = observe_with_ax(ax);
+        assert_unknown_and_safe(&v);
+        assert!(has_finding(&v, "ax_window_fields_unverified"));
+        assert_eq!(v["ax_windows"][0]["title_truncated"], true);
+        assert_eq!(v["ax_windows"][0]["role_truncated"], true);
+    }
+    #[test]
+    fn duplicate_ax_windows_are_listed_not_resolved() {
+        let mut ax = good_ax();
+        ax["window_count_reported"] = 2.into();
+        ax["windows"] = json!([
+            {"owner_pid":42,"path":[0],"role":"AXWindow","title":"Test","frame":{"x":0,"y":0,"width":100,"height":80}},
+            {"owner_pid":42,"path":[1],"role":"AXWindow","title":"Test","frame":{"x":0,"y":0,"width":100,"height":80}}
+        ]);
+        let v = observe_with_ax(ax);
+        assert_unknown_and_safe(&v);
+        assert_eq!(v["geometry_hint"]["status"], "raw_exact_matches");
+        assert_eq!(v["geometry_hint"]["candidate_count"], 2);
+        assert_eq!(v["geometry_hint"]["ax_paths"], json!([[0], [1]]));
+        assert_eq!(v["geometry_hint"]["action_allowed"], false);
+    }
+    #[test]
+    fn ax_error_status_with_windows_is_flagged_as_identity_problem() {
+        let mut ax = good_ax();
+        ax["status"] = "error".into();
+        let v = observe_with_ax(ax);
+        assert_unknown_and_safe(&v);
+        assert!(has_finding(&v, "process_identity_unverified_or_changed"));
+        assert_eq!(v["ax_windows"].as_array().unwrap().len(), 1);
+        assert_eq!(v["evidence"]["ax_windows"]["status"], "error");
+    }
+    #[test]
+    fn ax_window_with_missing_owner_pid_is_flagged() {
+        let mut ax = good_ax();
+        ax["windows"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("owner_pid");
+        let v = observe_with_ax(ax);
+        assert_unknown_and_safe(&v);
+        assert!(has_finding(&v, "ax_window_fields_unverified"));
+        assert_eq!(v["ax_windows"][0]["title"], "Test");
     }
 }

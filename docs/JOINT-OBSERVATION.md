@@ -21,3 +21,17 @@
 同日唯讀測試遊戲與另一個 App。兩者的頂層視窗清單都沒有因子樹而截斷。遊戲有一個幾何候選；另一個 App 有視窗缺少標題，候選仍為未知。兩者均缺座標校準、禁止操作。這不是對所有 App 的驗證，也沒有保存另一個 App 的標題或內容。
 
 2026-11-09：`ax_field_diagnostics` 列出缺少或截斷標題的視窗數、缺少幾何的數量，以及未校準矩形的重疊數。無法比較時重疊數為 `null`。它不列出新增的標題或座標，也不改變綁定結果。對另一個 App 的唯讀測試中，一個無標題視窗的原始矩形與目標重疊；因座標系未校準，這不是實際遮擋的證明。主結果仍為未知。
+
+## AX 資料不完整時的回報
+
+`live_ax_cg::observe` 一律不帶校準。取樣全部完成時，頂層 `reason` 恆為 `calibration_missing`，AX 資料不完整的原因記在 `findings`，其他可用資訊照常保留（`ax_windows`、`ax_field_diagnostics`、`geometry_hint`、`cg_before_target`、`evidence`）。這類結果都是 `status=unknown`、`binding=unverified`、`action_allowed=false`。任何一個取樣呼叫失敗（例如 `failed_stage=accessibility`）時則改回 `reason=observation_failed`，沒有 `binding`、`ax_windows` 等欄位，只保留 `evidence` 裡已取得的取樣。
+
+| 情況 | `findings` 或 `reason` | 保留的資訊 |
+|---|---|---|
+| AX 結果的 `scope` 不是 `process_ax_windows`、`cg_window_binding` 不是 `unverified`、整體 `truncated`、缺 `windows` 陣列、`window_count_reported` 與實際視窗數不符 | `ax_snapshot_incomplete_or_unsafe` | 已取得的視窗摘要（缺 `windows` 時為空陣列）、`evidence.ax_windows`、CG 目標視窗、顯示器與程序身分證據 |
+| AX 視窗缺 `title`、`frame` 或 `role`，`role` 不是 `AXWindow`，`title_truncated` 或 `role_truncated`，標題為空白，`frame` 無效（零尺寸或非有限值），`owner_pid` 不符，`path` 與位置不符 | `ax_window_fields_unverified` | 摘要 `ax_windows` 保存解析後的值（格式錯誤的 `frame` 或 `path` 會變成 `null` 或空陣列），原始值仍在 `evidence.ax_windows.windows`；`ax_field_diagnostics` 列出缺少或截斷標題的數量與未校準的重疊數 |
+| AX 結果的程序身分無法確認（例如 `status` 為 `error`，即使仍有視窗；`status` 本身不會觸發 `ax_snapshot_incomplete_or_unsafe`），或前後身分不同 | `process_identity_unverified_or_changed` | 擷取前的身分與其他取樣仍保留在 `evidence` |
+| 兩個以上 AX 視窗的標題與幾何都和 CG 目標完全相同 | 不是錯誤；`geometry_hint.status` 為 `raw_exact_matches`，`candidate_count` 大於 1 | 全部候選的 `ax_paths` 都列出，不選擇其中一個 |
+| 取樣呼叫失敗（AX 呼叫失敗時 `failed_stage=accessibility`） | `reason=observation_failed`、`error`、`failed_stage` | `evidence` 內已取得的 `cg_before`、`display_before`、`process_identity.before` 等；沒有 `binding`、`ax_windows`、`geometry_hint` |
+
+`raw_exact_matches` 只在程序身分、快照與每個 AX 視窗都通過驗證時才出現，此時 `candidate_count` 可為 0、1 或更多；否則 `geometry_hint.status` 為 `unknown`。重複候選只列出、不解析；`ax_paths` 與座標是未校準的原始資料，不可用於操作。`ax_cg::match_candidate` 在有校準時對同樣的缺陷回報 `ax_snapshot_incomplete_or_unsafe`、`ax_window_incomplete_or_invalid`、`cg_target_title_missing` 或 `multiple_exact_ax_candidates`（`Ambiguous`），也一律 `action_allowed=false`。
