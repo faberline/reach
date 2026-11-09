@@ -64,3 +64,24 @@ fn provenance_describes_source_without_naming_it() {
         );
     }
 }
+
+#[test]
+fn readme_states_the_split_with_surface() {
+    let readme = read(&root().join("README.md"));
+    let section: Vec<&str> = readme
+        .lines()
+        .skip_while(|l| !l.starts_with("## 與 surface 的分工"))
+        .skip(1)
+        .take_while(|l| !l.starts_with("## "))
+        .collect();
+    assert!(
+        !section.is_empty(),
+        "README.md must have a `## 與 surface 的分工` section"
+    );
+    let text = section.join("\n");
+    for needle in ["surface", "cu-agent", "不含", "faberline/surface"] {
+        assert!(text.contains(needle), "the section must mention {needle}");
+    }
+    let lines = section.iter().filter(|l| !l.trim().is_empty()).count();
+    assert!(lines <= 8, "the section must stay short, got {lines} lines");
+}

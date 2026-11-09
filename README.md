@@ -4,6 +4,10 @@
 
 Reach 與 agent 無關：它不依賴 Claude、Codex 或任何 agent 的 API、設定檔或 plugin 格式。任何能啟動程序並讀寫 JSON 的 agent 或程式，都用同一個 CLI 呼叫它。Reach 負責提供可檢查的觀察（視窗、無障礙資料、截圖、OCR、證據）與未來經驗證的操作；判斷與決策由呼叫端負責。遊戲或特定 App 的邏輯不屬於 Reach。
 
+## 與 surface 的分工
+
+Reach 管工具：視窗、無障礙樹、截圖、OCR、證據，以及之後經驗證的輸入。[surface](https://github.com/faberline/surface) 是 UI 框架，要驗證什麼由它決定；它的真機驗證把 `cu-agent` 當測試工具來呼叫（faberline/surface#99）。Reach 不含任何 surface 專用邏輯。輸入目前仍一律停用，見下方「現況」。
+
 ## 任何 agent 怎麼呼叫
 
 `cu-agent` 每次讀一個 JSON 請求、輸出一個 JSON 回應（stdin → stdout）。先問它支援什麼：
