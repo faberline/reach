@@ -59,6 +59,7 @@ Swift helper 輸出在 `target/debug/`。建置成功不代表已取得權限。
 - [docs/AGENT-CLI.md](docs/AGENT-CLI.md)：JSON CLI
 - [docs/CAPABILITIES.md](docs/CAPABILITIES.md)：現有能力與限制
 - [docs/BUILD.md](docs/BUILD.md)：獨立建置、權限與簽章
+- [docs/WINDOW-IDENTITY.md](docs/WINDOW-IDENTITY.md)：視窗身分、擷取證據與限制
 - [docs/PLATFORM.md](docs/PLATFORM.md)：平台邊界與新增平台的步驟
 - [docs/VIRTUAL-INPUT.md](docs/VIRTUAL-INPUT.md)：離線虛擬輸入
 - [docs/BACKGROUND-INPUT.md](docs/BACKGROUND-INPUT.md)：背景輸入評估（研究，不是驗證）

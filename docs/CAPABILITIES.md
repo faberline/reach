@@ -2,7 +2,7 @@
 
 此專案是通用層。它管理 macOS 視窗身分、座標、截圖、無障礙資料和輸入後端。它不包含任何特定遊戲的畫面類別、隊伍或遊戲規則。
 
-Agent 可使用[通用 JSON CLI](AGENT-CLI.md)逐步呼叫視窗、無障礙、擷取及未來輸入介面。現有 `action` 請求一律回報不支援，不送出事件。 單獨建置方式見[獨立建置說明](BUILD.md)。
+Agent 可使用[通用 JSON CLI](AGENT-CLI.md)逐步呼叫視窗、無障礙、擷取及未來輸入介面。現有 `action` 請求一律回報不支援，不送出事件。 單獨建置方式見[獨立建置說明](BUILD.md)。視窗身分、擷取證據欄位與限制見[視窗身分與擷取證據](WINDOW-IDENTITY.md)。
 
 遊戲畫面判讀、Core ML、關卡決策和紀錄由呼叫端的獨立程式負責，不在 Reach。該程式透過同一個 JSON CLI 或 Rust library 呼叫 Reach。
 

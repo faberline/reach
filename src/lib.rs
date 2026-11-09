@@ -299,6 +299,14 @@ pub fn inspect_target<B: Backend>(backend: &B, target: Target) -> Result<Window,
     Ok(first)
 }
 
+/// Version of the observation record. 2 adds `window_before` and `window_after`.
+const EVIDENCE_VERSION: u32 = 2;
+
+fn window_snapshot(w: &Window) -> Value {
+    json!({"pid":w.target.pid, "window_id":w.target.window_id, "layer":w.layer, "title":w.title,
+        "bounds_points":{"x":w.bounds.x,"y":w.bounds.y,"width":w.bounds.width,"height":w.bounds.height}})
+}
+
 pub fn observe<B: Backend>(backend: &B, target: Target, output: &Path) -> Result<Value, String> {
     if !output.is_absolute() || output.extension().and_then(|s| s.to_str()) != Some("png") {
         return Err("output must be an absolute path ending in .png".into());
@@ -370,6 +378,8 @@ pub fn observe<B: Backend>(backend: &B, target: Target, output: &Path) -> Result
         json!({"status":"captured", "decision":"unknown", "action_allowed":false,
         "reason":"no app-specific recognizer is configured", "target":{"pid":target.pid,"window_id":target.window_id},
         "process_identity":identity, "window_layer":before.layer, "surface_class":before.surface_class(),
+        "evidence_version":EVIDENCE_VERSION,
+        "window_before":window_snapshot(&before), "window_after":window_snapshot(&after),
         "capture":metadata, "note":"normal layer is only a candidate; visibility, focus and surface type are not proven"}),
     )
 }
@@ -413,6 +423,7 @@ fn observe_with_evidence_scoped<B: Backend>(
     let mut report = match observation {
         Ok(value) => value,
         Err(reason) => json!({"status":"error", "decision":"unknown", "action_allowed":false,
+            "evidence_version":EVIDENCE_VERSION,
             "target":{"pid":target.pid, "window_id":target.window_id},
             "requested_image_path":output, "image_ownership":"unverified", "error":reason}),
     };
@@ -1218,6 +1229,201 @@ mod tests {
             .unwrap_err()
             .contains("not a supported PNG"));
         fs::remove_file(path).unwrap();
+    }
+
+    fn win(window_id: u32, title: Option<&str>, width: f64, height: f64) -> Window {
+        Window {
+            target: Target::new(42, window_id).unwrap(),
+            layer: Some(0),
+            title: title.map(str::to_string),
+            bounds: Rect {
+                x: 10.0,
+                y: 20.0,
+                width,
+                height,
+            },
+        }
+    }
+
+    fn ok_identity() -> Result<Value, String> {
+        Ok(json!({"status":"ok", "pid":42, "process_start_unix_seconds":123.0}))
+    }
+
+    /// Scripted inventories and identities; the first `windows` call is
+    /// "before" and every later call is "after".
+    struct ListFake {
+        before: Vec<Window>,
+        after: Vec<Window>,
+        identity: Vec<Result<Value, String>>,
+        capture_owner_pid: i32,
+        capture_window_id: u32,
+        identity_calls: Cell<usize>,
+        window_calls: Cell<usize>,
+        capture_calls: Cell<usize>,
+    }
+    impl ListFake {
+        fn new(windows: Vec<Window>) -> Self {
+            Self {
+                before: windows.clone(),
+                after: windows,
+                identity: vec![ok_identity()],
+                capture_owner_pid: 42,
+                capture_window_id: 7,
+                identity_calls: Cell::new(0),
+                window_calls: Cell::new(0),
+                capture_calls: Cell::new(0),
+            }
+        }
+    }
+    impl Backend for ListFake {
+        fn identity(&self, _: i32) -> Result<Value, String> {
+            let n = self.identity_calls.get();
+            self.identity_calls.set(n + 1);
+            self.identity[n.min(self.identity.len() - 1)].clone()
+        }
+        fn windows(&self, _: Option<i32>) -> Result<Vec<Window>, String> {
+            let n = self.window_calls.get();
+            self.window_calls.set(n + 1);
+            Ok(if n == 0 {
+                self.before.clone()
+            } else {
+                self.after.clone()
+            })
+        }
+        fn capture(&self, _: Target, out: &Path) -> Result<Value, String> {
+            self.capture_calls.set(self.capture_calls.get() + 1);
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(out)
+                .unwrap();
+            file.write_all(PNG).unwrap();
+            let b = self.before[0].bounds;
+            Ok(
+                json!({"window_id":self.capture_window_id, "owner_pid":self.capture_owner_pid,
+                "image_path":out, "image_sha256":image_info(out).unwrap().0,
+                "window_frame_points":{"x":b.x,"y":b.y,"width":b.width,"height":b.height},
+                "image_width":1, "image_height":1}),
+            )
+        }
+    }
+    fn target() -> Target {
+        Target::new(42, 7).unwrap()
+    }
+
+    #[test]
+    fn duplicate_candidates_are_ambiguous() {
+        let image = TestImage::new();
+        let b = ListFake::new(vec![win(7, None, 100.0, 80.0), win(7, None, 100.0, 80.0)]);
+        let err = observe(&b, target(), image.path()).unwrap_err();
+        assert!(err.contains("ambiguous"), "{err}");
+        assert_eq!(b.capture_calls.get(), 0);
+    }
+
+    #[test]
+    fn missing_target_is_not_visible() {
+        for windows in [vec![], vec![win(8, None, 100.0, 80.0)]] {
+            let image = TestImage::new();
+            let b = ListFake::new(windows);
+            let err = observe(&b, target(), image.path()).unwrap_err();
+            assert!(err.contains("not currently visible"), "{err}");
+            assert_eq!(b.capture_calls.get(), 0);
+        }
+    }
+
+    #[test]
+    fn invalid_geometry_is_not_a_candidate() {
+        for (width, height) in [(0.0, 80.0), (100.0, 0.0), (f64::NAN, 80.0)] {
+            let image = TestImage::new();
+            let b = ListFake::new(vec![win(7, None, width, height)]);
+            let err = observe(&b, target(), image.path()).unwrap_err();
+            assert!(err.contains("not currently visible"), "{err}");
+            assert_eq!(b.capture_calls.get(), 0);
+        }
+    }
+
+    #[test]
+    fn title_change_does_not_change_identity() {
+        let image = TestImage::new();
+        let mut b = ListFake::new(vec![win(7, Some("a"), 100.0, 80.0)]);
+        b.after = vec![win(7, Some("b"), 100.0, 80.0)];
+        let result = observe(&b, target(), image.path()).unwrap();
+        assert_eq!(result["window_before"]["title"], "a");
+        assert_eq!(result["window_after"]["title"], "b");
+        assert_eq!(result["action_allowed"], false);
+    }
+
+    #[test]
+    fn capture_metadata_owner_or_window_mismatch_is_rejected() {
+        for (owner, window) in [(43, 7), (42, 8)] {
+            let image = TestImage::new();
+            let mut b = ListFake::new(vec![win(7, None, 100.0, 80.0)]);
+            b.capture_owner_pid = owner;
+            b.capture_window_id = window;
+            let err = observe(&b, target(), image.path()).unwrap_err();
+            assert!(err.contains("capture metadata does not match"), "{err}");
+        }
+    }
+
+    #[test]
+    fn identity_must_be_ok_and_match_pid() {
+        let bad = [
+            json!({"status":"error", "pid":42, "process_start_unix_seconds":123.0}),
+            json!({"status":"ok", "pid":43, "process_start_unix_seconds":123.0}),
+            json!({"status":"ok", "pid":42}),
+            json!({"status":"ok", "pid":42, "process_start_unix_seconds":0.0}),
+        ];
+        for identity in bad {
+            let image = TestImage::new();
+            let mut b = ListFake::new(vec![win(7, None, 100.0, 80.0)]);
+            b.identity = vec![Ok(identity)];
+            let err = observe(&b, target(), image.path()).unwrap_err();
+            assert!(
+                err.contains("process identity is missing or invalid"),
+                "{err}"
+            );
+            assert_eq!(b.window_calls.get(), 0);
+        }
+    }
+
+    #[test]
+    fn second_identity_failure_is_an_error() {
+        let image = TestImage::new();
+        let mut b = ListFake::new(vec![win(7, None, 100.0, 80.0)]);
+        b.identity = vec![ok_identity(), Err("boom".into())];
+        let err = observe(&b, target(), image.path()).unwrap_err();
+        assert!(err.contains("boom"), "{err}");
+
+        let image = TestImage::new();
+        let mut b = ListFake::new(vec![win(7, None, 100.0, 80.0)]);
+        b.identity = vec![ok_identity(), Err("boom".into())];
+        let result = observe_with_evidence(&b, target(), image.path()).unwrap();
+        assert_eq!(result["status"], "error");
+        assert_eq!(result["image_ownership"], "unverified");
+        assert!(evidence_path(image.path()).unwrap().is_file());
+    }
+
+    #[test]
+    fn sidecar_records_before_and_after_windows() {
+        let image = TestImage::new();
+        let mut b = ListFake::new(vec![win(7, Some("t"), 100.0, 80.0)]);
+        b.after = vec![win(7, Some("t"), 100.0, 80.0)];
+        observe_with_evidence(&b, target(), image.path()).unwrap();
+        let saved: Value =
+            serde_json::from_slice(&fs::read(evidence_path(image.path()).unwrap()).unwrap())
+                .unwrap();
+        assert_eq!(saved["evidence_version"], 2);
+        assert_eq!(saved["window_before"]["window_id"], 7);
+        assert_eq!(saved["window_before"]["pid"], 42);
+        assert_eq!(saved["window_before"]["layer"], 0);
+        assert_eq!(saved["window_after"]["bounds_points"]["width"], 100.0);
+        assert_eq!(saved["action_allowed"], false);
+        assert_eq!(saved["decision"], "unknown");
+        let failed = ListFake::new(vec![]);
+        let image = TestImage::new();
+        let report = observe_with_evidence(&failed, target(), image.path()).unwrap();
+        assert_eq!(report["status"], "error");
+        assert_eq!(report["evidence_version"], 2);
     }
 }
 
