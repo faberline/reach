@@ -534,4 +534,131 @@ mod tests {
             );
         }
     }
+
+    /// What `build-agent-app.sh` must never do: certificate, keychain or TCC handling,
+    /// privileged or destructive commands. Substrings first, then whole words.
+    fn forbidden_in_app_script(script: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        for needle in ["import", "add-trusted-cert", "create-keychain", "keychain"] {
+            if script.contains(needle) {
+                found.push(needle.to_string());
+            }
+        }
+        for word in script.split_whitespace() {
+            let word = word.trim_matches(|c: char| !(c.is_alphanumeric() || c == '-'));
+            if ["security", "tccutil", "sudo", "open", "defaults", "rm"].contains(&word) {
+                found.push(word.to_string());
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn agent_app_plist_declares_identity_and_permissions() {
+        let plist = include_str!("../ReachAgent-Info.plist");
+        assert!(plist.contains("<string>dev.faberline.reach.agent</string>"));
+        let flat = plist.split_whitespace().collect::<Vec<_>>().join("");
+        assert!(
+            flat.contains("<key>LSUIElement</key><true/>"),
+            "LSUIElement must be true"
+        );
+        assert!(
+            flat.contains("<key>CFBundleExecutable</key><string>ReachAgent</string>"),
+            "CFBundleExecutable must be ReachAgent"
+        );
+        for key in [
+            "NSAccessibilityUsageDescription",
+            "NSScreenCaptureUsageDescription",
+            "ReachPostEventUsageDescription",
+        ] {
+            assert!(
+                plist.contains(&format!("<key>{key}</key>")),
+                "Info.plist must have {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_app_script_never_touches_certificates_keychain_or_tcc() {
+        let script = include_str!("../build-agent-app.sh");
+        for needed in [
+            "codesign",
+            "REACH_SIGN_IDENTITY",
+            "--adhoc",
+            "dev.faberline.reach.agent",
+        ] {
+            assert!(
+                script.contains(needed),
+                "build-agent-app.sh must contain {needed}"
+            );
+        }
+        assert_eq!(
+            forbidden_in_app_script(script),
+            Vec::<String>::new(),
+            "build-agent-app.sh must not handle certificates, the keychain or TCC"
+        );
+        // The check itself fails for the commands it is meant to catch, and not for plain words.
+        assert_eq!(
+            forbidden_in_app_script("security import cert.p12"),
+            ["import", "security"]
+        );
+        assert_eq!(
+            forbidden_in_app_script("sudo tccutil reset All; rm -rf x"),
+            ["sudo", "tccutil", "rm"]
+        );
+        assert!(forbidden_in_app_script("perform the form step").is_empty());
+    }
+
+    #[cfg(unix)]
+    fn run_app_script(args: &[&str], identity: Option<&str>) -> std::process::Output {
+        let mut command = std::process::Command::new("sh");
+        command
+            .arg("build-agent-app.sh")
+            .args(args)
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .env_remove("REACH_SIGN_IDENTITY");
+        if let Some(identity) = identity {
+            command.env("REACH_SIGN_IDENTITY", identity);
+        }
+        command.output().expect("sh must run")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_app_script_stops_without_an_identity() {
+        for identity in [None, Some("")] {
+            let output = run_app_script(&[], identity);
+            assert_eq!(output.status.code(), Some(2), "identity {identity:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("REACH_SIGN_IDENTITY"),
+                "stderr must explain the missing identity: {stderr}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_app_script_rejects_unknown_arguments() {
+        assert_eq!(run_app_script(&["--bogus"], None).status.code(), Some(2));
+        assert_eq!(
+            run_app_script(&["--adhoc", "--adhoc"], None).status.code(),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn build_doc_describes_the_signing_flow() {
+        let doc = include_str!("../docs/BUILD.md");
+        for needle in [
+            "build-agent-app.sh",
+            "REACH_SIGN_IDENTITY",
+            "--adhoc",
+            "程式碼簽署",
+            "designated requirement",
+            "## 權限與簽章\n",
+        ] {
+            assert!(doc.contains(needle), "docs/BUILD.md must mention {needle}");
+        }
+    }
 }

@@ -10,6 +10,7 @@ sh build-frame-status.sh
 sh build-stream-image.sh
 sh build-ocr.sh
 sh build-agent.sh
+sh build-agent-app.sh --adhoc
 ```
 
 Rust 第一次建置可能需要下載 `Cargo.lock` 指定的套件。已備妥套件時，可以在 `cargo build` 加上 `--offline`。Swift helper 位於 `target/debug`。它們依賴 macOS 系統框架與對應權限；建置成功不代表已取得權限。
@@ -46,6 +47,17 @@ CI 只有一個 workflow（`.github/workflows/ci.yml`，名稱 `ci`），依 aw 
 
 需要權限的部分（標 `#[ignore]` 的測試）必須在已授權的本機以 `cargo test --locked -- --ignored` 執行並把輸出貼在 PR；CI 不驗證它們。
 
-## 權限與簽章（設計備註，尚未實作）
+## 權限與簽章
 
 macOS 的 TCC 權限（Accessibility、Screen Recording、事件送出）綁在 App 的簽章身分上。直接從 terminal 或 agent 的 shell 執行 CLI 時，權限會被算到上層程序（terminal、agent）。ad-hoc 簽章的 App 每次重新建置都會改變 cdhash，使用者必須重新授權，因此**重新建置會掉授權**。未來需要權限的動作應交給有固定 bundle id（建議 `dev.faberline.reach.*`）與穩定簽章的獨立 helper App。三種權限須分開回報：Accessibility、Screen Recording（`CGPreflightScreenCaptureAccess`）、事件送出（`CGPreflightPostEventAccess`）；缺任一項回報 unknown／denied，不得靜默降級。
+
+ReachAgent 服務（見 [ReachAgent 服務協定](AGENT-SERVICE.md)）就是這個 helper App：bundle id `dev.faberline.reach.agent`、`LSUIElement`（沒有 Dock 圖示）、`ReachAgent-Info.plist` 為三種權限各有用途說明。`sh build-agent-app.sh` 建置、簽章並安裝到 `~/Applications/ReachAgent.app`；`sh build-agent-app.sh --adhoc` 只在暫時目錄建置並做 ad-hoc 簽章、不安裝，CI 使用這個模式。
+
+建立本機憑證與安裝由使用者自己做；腳本與 Reach 絕不建立、匯入或信任憑證，也不改鑰匙圈與權限：
+
+1. 一次性建立憑證：開啟「鑰匙圈存取」，選單「憑證輔助程式」→「建立憑證⋯」，名稱例如 `Reach Local Signing`，身分類型選「自簽根憑證」，憑證類型選「程式碼簽署」。建立後可自己執行 `security find-identity -v -p codesigning` 確認名稱。
+2. 安裝：`REACH_SIGN_IDENTITY="Reach Local Signing" sh build-agent-app.sh`。未設定 `REACH_SIGN_IDENTITY` 時腳本會在建置前停止並說明原因，**不會退回 ad-hoc**。
+3. 驗證身分穩定：連續兩次建置印出的 designated requirement 必須相同（自簽憑證版本形如 `identifier "dev.faberline.reach.agent" and certificate leaf = H"…"`）。`--adhoc` 版本是 `cdhash`，每次建置可能不同，所以只供 CI 與建置檢查。
+4. 授權：到系統設定的隱私權與安全性，由使用者自己把 `~/Applications/ReachAgent.app` 加入「輔助使用」與「螢幕與系統錄音」。腳本不改 TCC。
+
+限制：不含 Developer ID、公證與散布到其他 Mac，也不含登入項目自動啟動。
