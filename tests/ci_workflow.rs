@@ -2,6 +2,29 @@
 //! They read files only.
 use std::{fs, path::PathBuf};
 
+const LINUX_TESTS: [&str; 11] = [
+    "ax_incomplete_docs",
+    "bin_platform_split",
+    "calibration_docs",
+    "ci_workflow",
+    "docs_links",
+    "docs_public_paths",
+    "import_hygiene",
+    "platform_boundary",
+    "provenance_manifest",
+    "virtual_input",
+    "window_identity_docs",
+];
+const MACOS_ONLY_TESTS: [&str; 7] = [
+    "cli",
+    "cu_agent_cli",
+    "focus_watch_cli",
+    "headless_check_cli",
+    "hidden_appkit_check_cli",
+    "hidden_window_check_cli",
+    "macos_event_memory",
+];
+
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
@@ -281,5 +304,97 @@ fn build_doc_states_ci_scope() {
     let text = fs::read_to_string(root().join("docs/BUILD.md")).expect("docs/BUILD.md");
     for needle in ["## CI", "ubuntu-latest", "macos-latest", "gate", "#[ignore"] {
         assert!(text.contains(needle), "docs/BUILD.md must mention {needle}");
+    }
+    for needle in MACOS_ONLY_TESTS
+        .into_iter()
+        .chain(LINUX_TESTS)
+        .chain(["--workspace --all-targets", "CARGO_BIN_EXE"])
+    {
+        assert!(text.contains(needle), "docs/BUILD.md must mention {needle}");
+    }
+}
+
+/// Names after `--test` in a job block.
+fn test_flags(block: &str) -> Vec<String> {
+    let words = block.split_whitespace().collect::<Vec<_>>();
+    words
+        .windows(2)
+        .filter(|w| w[0] == "--test")
+        .map(|w| w[1].to_string())
+        .collect()
+}
+
+#[test]
+fn linux_runs_the_offline_integration_tests() {
+    let block = job_block(&workflow(), "test-linux");
+    assert!(
+        block.contains("cargo test --locked --lib"),
+        "test-linux must keep running the lib tests"
+    );
+    let flags = test_flags(&block);
+    for name in LINUX_TESTS {
+        assert!(
+            flags.iter().any(|f| f == name),
+            "test-linux must run `--test {name}`"
+        );
+    }
+    for name in MACOS_ONLY_TESTS {
+        assert!(
+            !flags.iter().any(|f| f == name),
+            "test-linux must not run the macOS-only test {name}"
+        );
+    }
+    assert!(
+        !block.contains("--workspace"),
+        "test-linux must not run the whole workspace"
+    );
+}
+
+#[test]
+fn every_integration_test_is_classified_and_linux_ones_are_offline() {
+    let mut found = fs::read_dir(root().join("tests"))
+        .expect("tests directory")
+        .filter_map(|e| {
+            let name = e.ok()?.file_name().to_string_lossy().into_owned();
+            name.strip_suffix(".rs").map(str::to_string)
+        })
+        .collect::<Vec<_>>();
+    found.sort();
+    let mut expected = LINUX_TESTS
+        .iter()
+        .chain(MACOS_ONLY_TESTS.iter())
+        .map(|s| s.to_string())
+        .collect::<Vec<_>>();
+    expected.sort();
+    let mut unique = expected.clone();
+    unique.dedup();
+    assert_eq!(
+        unique, expected,
+        "a test is listed as both Linux and macOS-only"
+    );
+    assert_eq!(
+        found, expected,
+        "classify every tests/*.rs file in LINUX_TESTS or MACOS_ONLY_TESTS (and docs/BUILD.md)"
+    );
+    let source = |name: &str| {
+        fs::read_to_string(root().join("tests").join(format!("{name}.rs")))
+            .unwrap_or_else(|e| panic!("cannot read tests/{name}.rs: {e}"))
+    };
+    // This file mentions the markers itself, so it is not scanned.
+    for name in LINUX_TESTS.into_iter().filter(|n| *n != "ci_workflow") {
+        let text = source(name);
+        assert!(
+            !text.contains("CARGO_BIN_EXE") && !text.contains("#![cfg(target_os"),
+            "tests/{name}.rs needs a macOS bin or cfg; move it to MACOS_ONLY_TESTS"
+        );
+    }
+    for name in MACOS_ONLY_TESTS {
+        let text = source(name);
+        assert!(
+            text.contains("CARGO_BIN_EXE") || text.contains("#![cfg(target_os = \"macos\")]"),
+            "tests/{name}.rs launches no bin and has no macOS cfg; move it to LINUX_TESTS \
+             (CARGO_BIN_EXE only shows that a test launches a bin, not that it needs macOS; \
+             say why in docs/BUILD.md)"
+        );
     }
 }

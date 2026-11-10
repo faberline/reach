@@ -31,11 +31,13 @@ cargo test --locked
 CI 只有一個 workflow（`.github/workflows/ci.yml`，名稱 `ci`），依 aw 的 CI 階段標準分成 `lint → test-linux／test-macos → gate`：
 
 - `lint`（`ubuntu-latest`）：只跑 `cargo fmt --all -- --check` 與 `cargo clippy --workspace --all-targets --locked -- -D warnings`。
-- `test-linux`（`ubuntu-latest`）：`cargo test --locked --lib`。
+- `test-linux`（`ubuntu-latest`，顯示名稱 `test: linux (lib, offline)`）：`cargo test --locked --lib`，再加一步只讀檔或純離線的整合測試：`ax_incomplete_docs`、`bin_platform_split`、`calibration_docs`、`ci_workflow`、`docs_links`、`docs_public_paths`、`import_hygiene`、`platform_boundary`、`provenance_manifest`、`virtual_input`、`window_identity_docs`。
 - `test-macos`（`macos-latest`；本儲存庫是公開的，所以免費）：先以 `sh build-capture.sh` 建置擷取 helper 並執行其 `--self-test`（只用合成 PNG，不擷取螢幕，不需權限），再跑 `cargo test --workspace --locked --no-fail-fast`。
 - `gate`：`if: always()`，等所有 job；只有 `lint` 成功且其他 job 都成功或略過時才通過。之後若加 ruleset，只需要求 `gate`，名稱不可改。
 
-`test-linux` 目前只跑 lib；整合測試（含 `import_hygiene`、`docs_links`、`provenance_manifest`）與兩個 bin 的測試只由 `test-macos` 執行，等 #11 完成後再評估是否搬到 Linux。`lint` 在 Linux 對整個 workspace 做 clippy，所以 bin 在 Linux 至少通過型別檢查。
+只在 `test-macos` 跑的整合測試是 `cli`、`cu_agent_cli`、`focus_watch_cli`、`headless_check_cli`、`hidden_appkit_check_cli`、`hidden_window_check_cli` 與 `macos_event_memory`。原因有三種：`cli` 與 `cu_agent_cli` 用 `CARGO_BIN_EXE_*` 啟動 `mac-computer-use` 與 `cu-agent`，這兩個 bin 在非 macOS 只回報不支援，行為與測試預期不同；`focus_watch_cli`、`headless_check_cli`、`hidden_appkit_check_cli`、`hidden_window_check_cli` 是 `#![cfg(unix)]` 的程序測試，用 `CARGO_BIN_EXE_*` 啟動監督用 bin 並以 `/bin/sh` 假 helper 驅動，不是讀檔測試，也尚未在 Linux 驗證，所以留在 `test-macos`；`macos_event_memory` 是 `#![cfg(target_os = "macos")]`，使用 Core Graphics。bin 內部的單元測試也只在 `test-macos` 跑。新增 `tests/*.rs` 時必須歸入 Linux 或 macOS-only 其中一類，並更新 `.github/workflows/ci.yml` 與本節；`tests/ci_workflow.rs` 會檢查。
+
+`lint` 在 Linux 執行 `cargo clippy --workspace --all-targets --locked -- -D warnings`（`--workspace --all-targets` 涵蓋 lib、全部 bin 與測試 profile），所以 bin 在 Linux 通過型別檢查與 clippy，不需另外的 bin clippy 指令。
 
 需要螢幕錄製、輔助使用權限或 window server 的測試標 `#[ignore = "<原因>"]`，不在 CI 執行，只在已授權的本機以 `cargo test --locked -- --ignored` 執行。
 
