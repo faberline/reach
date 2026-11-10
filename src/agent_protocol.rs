@@ -8,17 +8,25 @@ use serde_json::{json, Value};
 pub const PROTOCOL_VERSION: u32 = 1;
 /// Longest accepted request line, in bytes, without the trailing newline.
 pub const MAX_LINE_BYTES: usize = 65536;
-pub const METHODS: [&str; 5] = [
+pub const METHODS: [&str; 7] = [
     "describe",
     "permissions",
     "request_permissions",
     "capture",
     "capture_all_windows",
+    "accessibility",
+    "accessibility_subtree",
 ];
 /// Longest accepted `image` path of a capture request, in bytes.
 pub const MAX_IMAGE_PATH_BYTES: usize = 1024;
 /// Largest image side, in pixels, that a capture may report.
 const MAX_IMAGE_SIDE: u64 = 8192;
+/// Most nodes one accessibility report may count (the Swift `maxNodes`).
+const MAX_AX_NODES: u64 = 160;
+/// Most windows one accessibility report may list (the Swift `maxWindows`).
+const MAX_AX_WINDOWS: usize = 32;
+/// Longest accepted subtree `path`.
+const MAX_SUBTREE_PATH: usize = 8;
 pub const PERMISSIONS: [&str; 3] = ["accessibility", "screen_recording", "post_event"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +79,8 @@ pub enum Method {
     RequestPermissions,
     Capture,
     CaptureAllWindows,
+    Accessibility,
+    AccessibilitySubtree,
 }
 
 impl Method {
@@ -81,6 +91,8 @@ impl Method {
             "request_permissions" => Some(Method::RequestPermissions),
             "capture" => Some(Method::Capture),
             "capture_all_windows" => Some(Method::CaptureAllWindows),
+            "accessibility" => Some(Method::Accessibility),
+            "accessibility_subtree" => Some(Method::AccessibilitySubtree),
             _ => None,
         }
     }
@@ -373,6 +385,211 @@ pub fn check_capture_result(
     Ok(())
 }
 
+/// A positive 32-bit process id from `object["pid"]`.
+fn positive_pid(object: &serde_json::Map<String, Value>) -> Result<i32, AgentError> {
+    object
+        .get("pid")
+        .and_then(Value::as_i64)
+        .and_then(|n| i32::try_from(n).ok())
+        .filter(|n| *n > 0)
+        .ok_or_else(|| AgentError::new("invalid_params", "`pid` must be a positive 32-bit integer"))
+}
+
+/// The validated params of `accessibility`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessibilityParams {
+    pub pid: i32,
+    pub windows_only: bool,
+}
+
+/// `pid` is required; `windows_only` is an optional boolean (default false). Nothing else.
+/// The Swift `parseAccessibilityParams` follows the same rules.
+pub fn parse_accessibility_params(params: &Value) -> Result<AccessibilityParams, AgentError> {
+    let invalid = |message: &str| AgentError::new("invalid_params", message);
+    let object = params
+        .as_object()
+        .ok_or_else(|| invalid("params must be an object"))?;
+    if let Some(extra) = object
+        .keys()
+        .find(|k| !["pid", "windows_only"].contains(&k.as_str()))
+    {
+        return Err(invalid(&format!("unknown parameter `{extra}`")));
+    }
+    let pid = positive_pid(object)?;
+    let windows_only = match object.get("windows_only") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return Err(invalid("`windows_only` must be a boolean")),
+    };
+    Ok(AccessibilityParams { pid, windows_only })
+}
+
+/// The validated params of `accessibility_subtree`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubtreeParams {
+    pub pid: i32,
+    pub source: String,
+    pub path: Vec<u8>,
+}
+
+/// Exactly `pid`, `source` (`main`, `focused` or `windows`) and `path` (at most 8 child
+/// indexes from 0 to 159; `windows` needs a first index from 0 to 31).
+/// The Swift `parseSubtreeParams` follows the same rules.
+pub fn parse_subtree_params(params: &Value) -> Result<SubtreeParams, AgentError> {
+    let invalid = |message: &str| AgentError::new("invalid_params", message);
+    let object = params
+        .as_object()
+        .ok_or_else(|| invalid("params must be an object"))?;
+    if let Some(extra) = object
+        .keys()
+        .find(|k| !["pid", "source", "path"].contains(&k.as_str()))
+    {
+        return Err(invalid(&format!("unknown parameter `{extra}`")));
+    }
+    let pid = positive_pid(object)?;
+    let source = match object.get("source").and_then(Value::as_str) {
+        Some(s @ ("main" | "focused" | "windows")) => s,
+        _ => return Err(invalid("`source` must be main, focused or windows")),
+    };
+    let items = object
+        .get("path")
+        .and_then(Value::as_array)
+        .filter(|a| a.len() <= MAX_SUBTREE_PATH)
+        .ok_or_else(|| invalid("`path` must be an array of at most 8 integers"))?;
+    let mut path = Vec::with_capacity(items.len());
+    for item in items {
+        let index = item
+            .as_u64()
+            .filter(|n| *n < MAX_AX_NODES)
+            .and_then(|n| u8::try_from(n).ok())
+            .ok_or_else(|| invalid("`path` items must be integers from 0 to 159"))?;
+        path.push(index);
+    }
+    if source == "windows" {
+        match path.first() {
+            Some(first) if usize::from(*first) < MAX_AX_WINDOWS => {}
+            _ => {
+                return Err(invalid(
+                    "`path` for source windows must start with a window index from 0 to 31",
+                ))
+            }
+        }
+    }
+    Ok(SubtreeParams {
+        pid,
+        source: source.to_string(),
+        path,
+    })
+}
+
+/// Check an `accessibility` result against the request. The first mismatch is reported as
+/// `<field>: <reason>`.
+pub fn check_accessibility_result(
+    params: &AccessibilityParams,
+    result: &Value,
+) -> Result<(), String> {
+    let object = result
+        .as_object()
+        .ok_or_else(|| "result: not an object".to_string())?;
+    check_ax_common(object, params.pid)?;
+    let expected_tree = if params.windows_only {
+        "windows_only"
+    } else {
+        "full_bounded_tree"
+    };
+    if object.get("scope").and_then(Value::as_str) != Some("process_ax_windows") {
+        return Err("scope: must be process_ax_windows".to_string());
+    }
+    if object.get("tree_scope").and_then(Value::as_str) != Some(expected_tree) {
+        return Err(format!("tree_scope: must be {expected_tree}"));
+    }
+    if object
+        .get("window_count_reported")
+        .and_then(Value::as_u64)
+        .is_none()
+    {
+        return Err("window_count_reported: must be a non-negative integer".to_string());
+    }
+    match object.get("node_count").and_then(Value::as_u64) {
+        Some(n) if n <= MAX_AX_NODES => {}
+        _ => {
+            return Err(format!(
+                "node_count: must be an integer from 0 to {MAX_AX_NODES}"
+            ))
+        }
+    }
+    match object.get("windows").and_then(Value::as_array) {
+        Some(windows) if windows.len() <= MAX_AX_WINDOWS => {}
+        _ => {
+            return Err(format!(
+                "windows: must be an array of at most {MAX_AX_WINDOWS} items"
+            ))
+        }
+    }
+    match object.get("fallback") {
+        Some(Value::Null | Value::Object(_)) => {}
+        _ => return Err("fallback: must be null or an object".to_string()),
+    }
+    Ok(())
+}
+
+/// Check an `accessibility_subtree` result against the request.
+pub fn check_subtree_result(params: &SubtreeParams, result: &Value) -> Result<(), String> {
+    let object = result
+        .as_object()
+        .ok_or_else(|| "result: not an object".to_string())?;
+    check_ax_common(object, params.pid)?;
+    if object.get("source").and_then(Value::as_str) != Some(params.source.as_str()) {
+        return Err("source: differs from the request".to_string());
+    }
+    let expected_path: Vec<u64> = params.path.iter().map(|n| u64::from(*n)).collect();
+    let path: Option<Vec<u64>> = object
+        .get("path")
+        .and_then(Value::as_array)
+        .and_then(|a| a.iter().map(Value::as_u64).collect());
+    if path.as_deref() != Some(expected_path.as_slice()) {
+        return Err("path: differs from the request".to_string());
+    }
+    if !object.get("node").is_some_and(Value::is_object) {
+        return Err("node: must be an object".to_string());
+    }
+    match object.get("node_count").and_then(Value::as_u64) {
+        Some(n) if (1..=MAX_AX_NODES).contains(&n) => {}
+        _ => {
+            return Err(format!(
+                "node_count: must be an integer from 1 to {MAX_AX_NODES}"
+            ))
+        }
+    }
+    if object.get("scope").and_then(Value::as_str) != Some("read_only_subtree_unverified") {
+        return Err("scope: must be read_only_subtree_unverified".to_string());
+    }
+    Ok(())
+}
+
+/// The fields every accessibility report shares.
+fn check_ax_common(object: &serde_json::Map<String, Value>, pid: i32) -> Result<(), String> {
+    if object.get("schema_version").and_then(Value::as_u64) != Some(1) {
+        return Err("schema_version: must be 1".to_string());
+    }
+    if object.get("status").and_then(Value::as_str) != Some("ok") {
+        return Err("status: must be ok".to_string());
+    }
+    if object.get("pid").and_then(Value::as_i64) != Some(i64::from(pid)) {
+        return Err("pid: differs from the request".to_string());
+    }
+    if object.get("action_allowed") != Some(&Value::Bool(false)) {
+        return Err("action_allowed: must be false".to_string());
+    }
+    if object.get("cg_window_binding").and_then(Value::as_str) != Some("unverified") {
+        return Err("cg_window_binding: must be unverified".to_string());
+    }
+    if !object.get("truncated").is_some_and(Value::is_boolean) {
+        return Err("truncated: must be a boolean".to_string());
+    }
+    Ok(())
+}
+
 pub fn describe_result(app_version: &str, test_mode: bool) -> Value {
     json!({
         "app": "ReachAgent",
@@ -597,7 +814,6 @@ mod tests {
             Method::parse("capture_all_windows"),
             Some(Method::CaptureAllWindows)
         );
-        assert_eq!(METHODS.len(), 5);
         let d = describe_result("0.1.0", false);
         assert_eq!(d["methods"], json!(METHODS));
         let listed = d["methods"].as_array().expect("array");
@@ -780,12 +996,265 @@ mod tests {
     }
 
     #[test]
-    fn build_scripts_compile_the_capture_file() {
+    fn build_scripts_compile_the_service_files() {
         for script in [
             include_str!("../build-agent.sh"),
             include_str!("../build-agent-app.sh"),
         ] {
-            assert!(script.contains("ReachAgent.swift ReachAgentCapture.swift"));
+            assert!(script.contains(
+                "ReachAgent.swift ReachAgentCapture.swift ReachAgentAccessibility.swift"
+            ));
+        }
+    }
+
+    #[test]
+    fn accessibility_methods_are_registered() {
+        assert_eq!(Method::parse("accessibility"), Some(Method::Accessibility));
+        assert_eq!(
+            Method::parse("accessibility_subtree"),
+            Some(Method::AccessibilitySubtree)
+        );
+        assert_eq!(METHODS.len(), 7);
+        let d = describe_result("0.1.0", true);
+        assert_eq!(d["methods"], json!(METHODS));
+        let listed = d["methods"].as_array().expect("array");
+        assert!(listed.contains(&json!("accessibility")));
+        assert!(listed.contains(&json!("accessibility_subtree")));
+    }
+
+    #[test]
+    fn parse_accessibility_params_rules() {
+        assert_eq!(
+            parse_accessibility_params(&json!({"pid": 42})).expect("valid"),
+            AccessibilityParams {
+                pid: 42,
+                windows_only: false
+            }
+        );
+        assert_eq!(
+            parse_accessibility_params(&json!({"pid": 42, "windows_only": true})).expect("valid"),
+            AccessibilityParams {
+                pid: 42,
+                windows_only: true
+            }
+        );
+        for bad in [
+            json!([]),
+            json!(null),
+            json!({}),
+            json!({"pid": 0}),
+            json!({"pid": -1}),
+            json!({"pid": 1.5}),
+            json!({"pid": "42"}),
+            json!({"pid": true}),
+            json!({"pid": 2147483648u64}),
+            json!({"pid": 42, "windows_only": 1}),
+            json!({"pid": 42, "windows_only": "true"}),
+            json!({"pid": 1, "ax_helper": "/x"}),
+        ] {
+            let err = parse_accessibility_params(&bad).expect_err(&format!("{bad} must fail"));
+            assert_eq!(err.code, "invalid_params", "{bad}");
+        }
+    }
+
+    #[test]
+    fn parse_subtree_params_rules() {
+        assert_eq!(
+            parse_subtree_params(&json!({"pid": 42, "source": "main", "path": [0, 1]}))
+                .expect("valid"),
+            SubtreeParams {
+                pid: 42,
+                source: "main".into(),
+                path: vec![0, 1]
+            }
+        );
+        for ok in [
+            json!({"pid": 42, "source": "focused", "path": []}),
+            json!({"pid": 42, "source": "windows", "path": [31, 159]}),
+        ] {
+            parse_subtree_params(&ok).unwrap_or_else(|e| panic!("{ok} must pass: {e:?}"));
+        }
+        for bad in [
+            json!({"source": "main", "path": []}),
+            json!({"pid": 42, "path": []}),
+            json!({"pid": 42, "source": "main"}),
+            json!({"pid": 0, "source": "main", "path": []}),
+            json!({"pid": 42, "source": "other", "path": []}),
+            json!({"pid": 42, "source": "Main", "path": []}),
+            json!({"pid": 42, "source": 1, "path": []}),
+            json!({"pid": 42, "source": "main", "path": "0"}),
+            json!({"pid": 42, "source": "main", "path": [-1]}),
+            json!({"pid": 42, "source": "main", "path": [160]}),
+            json!({"pid": 42, "source": "main", "path": [1.5]}),
+            json!({"pid": 42, "source": "main", "path": ["0"]}),
+            json!({"pid": 42, "source": "main", "path": [0, 0, 0, 0, 0, 0, 0, 0, 0]}),
+            json!({"pid": 42, "source": "windows", "path": []}),
+            json!({"pid": 42, "source": "windows", "path": [32]}),
+            json!({"pid": 42, "source": "main", "path": [], "ax_helper": "/x"}),
+        ] {
+            let err = parse_subtree_params(&bad).expect_err(&format!("{bad} must fail"));
+            assert_eq!(err.code, "invalid_params", "{bad}");
+        }
+    }
+
+    fn accessibility_report() -> Value {
+        json!({
+            "schema_version": 1, "status": "ok", "pid": 42,
+            "process_start_unix_seconds": 1.0,
+            "process_start_source": "kernel_sysctl_kern_proc",
+            "bundle_id": null, "executable": null,
+            "scope": "process_ax_windows", "tree_scope": "full_bounded_tree",
+            "cg_window_binding": "unverified", "window_count_reported": 1,
+            "node_count": 1, "truncated": false, "action_allowed": false,
+            "windows": [{
+                "path": [0], "index": 0, "owner_pid": 42, "role": "AXWindow",
+                "title": "Fake", "actions": [],
+                "frame": {"x": 0, "y": 0, "width": 2, "height": 2}, "children": []
+            }],
+            "fallback": null
+        })
+    }
+
+    #[test]
+    fn check_accessibility_result_accepts_the_helper_report_and_rejects_mismatches() {
+        let full = AccessibilityParams {
+            pid: 42,
+            windows_only: false,
+        };
+        let only = AccessibilityParams {
+            pid: 42,
+            windows_only: true,
+        };
+        let report = accessibility_report();
+        assert_eq!(check_accessibility_result(&full, &report), Ok(()));
+        assert!(check_accessibility_result(&only, &report).is_err());
+        let mut windows_only = report.clone();
+        windows_only["tree_scope"] = json!("windows_only");
+        assert_eq!(check_accessibility_result(&only, &windows_only), Ok(()));
+        assert!(check_accessibility_result(&full, &windows_only).is_err());
+        for (field, value) in [
+            ("schema_version", json!(2)),
+            ("status", json!("process_unavailable")),
+            ("pid", json!(43)),
+            ("action_allowed", json!(true)),
+            ("scope", json!("other")),
+            ("cg_window_binding", json!("verified")),
+            ("window_count_reported", json!(-1)),
+            ("node_count", json!(161)),
+            ("truncated", json!("no")),
+            ("windows", json!({})),
+        ] {
+            let mut broken = report.clone();
+            broken[field] = value;
+            let err = check_accessibility_result(&full, &broken).expect_err(field);
+            assert!(err.contains(field), "{field}: {err}");
+        }
+        let mut node_count_text = report.clone();
+        node_count_text["node_count"] = json!("1");
+        let err = check_accessibility_result(&full, &node_count_text).unwrap_err();
+        assert!(err.contains("node_count"), "{err}");
+        let mut too_many = report.clone();
+        too_many["windows"] = json!(vec![json!({}); 33]);
+        let err = check_accessibility_result(&full, &too_many).expect_err("33 windows");
+        assert!(err.contains("windows"), "{err}");
+        let mut no_fallback = report.clone();
+        no_fallback
+            .as_object_mut()
+            .expect("object")
+            .remove("fallback");
+        let err = check_accessibility_result(&full, &no_fallback).expect_err("fallback");
+        assert!(err.contains("fallback"), "{err}");
+        assert!(check_accessibility_result(&full, &json!([])).is_err());
+    }
+
+    #[test]
+    fn check_subtree_result_accepts_the_helper_report_and_rejects_mismatches() {
+        let params = SubtreeParams {
+            pid: 42,
+            source: "main".into(),
+            path: vec![0, 1],
+        };
+        let report = json!({
+            "schema_version": 1, "status": "ok", "pid": 42,
+            "process_start_unix_seconds": 1.0,
+            "process_start_source": "kernel_sysctl_kern_proc",
+            "source": "main", "path": [0, 1],
+            "node": {"path": [0, 1], "owner_pid": 42, "role": "AXGroup", "title": null,
+                     "actions": [], "frame": null, "children": []},
+            "node_count": 1, "truncated": false,
+            "scope": "read_only_subtree_unverified",
+            "cg_window_binding": "unverified", "action_allowed": false
+        });
+        assert_eq!(check_subtree_result(&params, &report), Ok(()));
+        for (field, value) in [
+            ("pid", json!(43)),
+            ("source", json!("focused")),
+            ("path", json!([0, 2])),
+            ("node", json!([])),
+            ("node_count", json!(0)),
+            ("scope", json!("other")),
+            ("action_allowed", json!(true)),
+        ] {
+            let mut broken = report.clone();
+            broken[field] = value;
+            let err = check_subtree_result(&params, &broken).expect_err(field);
+            assert!(err.contains(field), "{field}: {err}");
+        }
+        assert!(check_subtree_result(&params, &json!(null)).is_err());
+    }
+
+    #[test]
+    fn accessibility_source_is_read_only_and_never_prompts() {
+        let ax = include_str!("../ReachAgentAccessibility.swift");
+        for needed in [
+            "AXUIElementCopyAttributeValue",
+            "AXUIElementCreateApplication",
+            "kAXWindowsAttribute",
+            "FakeAccessibilityBackend",
+        ] {
+            assert!(
+                ax.contains(needed),
+                "ReachAgentAccessibility.swift must contain {needed}"
+            );
+        }
+        for forbidden in [
+            "AXUIElementPerformAction",
+            "AXUIElementSetAttributeValue",
+            "AXIsProcessTrusted",
+            "CGEvent",
+            "postToPid",
+            "CGEventPost",
+            "CGRequestScreenCaptureAccess",
+            "CGWindowListCreateImage",
+            "@main",
+            "exit(",
+        ] {
+            assert!(
+                !ax.contains(forbidden),
+                "ReachAgentAccessibility.swift must not contain {forbidden}"
+            );
+        }
+        let service = include_str!("../ReachAgent.swift");
+        assert_eq!(
+            service.matches("SystemAccessibilityBackend()").count(),
+            1,
+            "the real accessibility backend is created only in main"
+        );
+    }
+
+    #[test]
+    fn service_doc_lists_the_accessibility_methods() {
+        let doc = include_str!("../docs/AGENT-SERVICE.md");
+        for needle in [
+            "accessibility_subtree",
+            "ax_failed",
+            "windows_only",
+            "尚未驗證",
+        ] {
+            assert!(
+                doc.contains(needle),
+                "docs/AGENT-SERVICE.md must mention {needle}"
+            );
         }
     }
 
@@ -842,6 +1311,7 @@ mod tests {
             "permission_denied",
             "not_requestable",
             "capture_failed",
+            "ax_failed",
         ] {
             assert!(
                 swift.contains(&format!("\"{code}\"")),

@@ -2,14 +2,15 @@ import ApplicationServices
 import CoreGraphics
 import Foundation
 
-// ReachAgent service (issues #33 and #35). It listens on a Unix domain socket and speaks the
+// ReachAgent service (issues #33, #35 and #39). It listens on a Unix domain socket and speaks the
 // line-based JSON protocol described in docs/AGENT-SERVICE.md. Window capture lives in
-// ReachAgentCapture.swift and runs only when `screen_recording` is granted. The service reads
-// no accessibility tree, posts no input event and asks for no permission at start-up.
+// ReachAgentCapture.swift and runs only when `screen_recording` is granted. Accessibility
+// snapshots live in ReachAgentAccessibility.swift and run only when `accessibility` is granted.
+// The service posts no input event and asks for no permission at start-up.
 
 let protocolVersion = 1
 let appVersion = "0.1.0"
-let methods = ["describe", "permissions", "request_permissions", "capture", "capture_all_windows"]
+let methods = ["describe", "permissions", "request_permissions", "capture", "capture_all_windows", "accessibility", "accessibility_subtree"]
 let permissionNames = ["accessibility", "screen_recording", "post_event"]
 let maxLineBytes = 65536
 let maxSocketPathBytes = 100
@@ -71,23 +72,29 @@ struct TestPermissionProvider: PermissionProvider {
     func request(_ names: [String]) -> [String: String] { current() }
 }
 
-/// Used by --self-test: `screen_recording` can be changed between connections, and nothing
-/// calls a system permission API.
+/// Used by --self-test: `screen_recording` and `accessibility` can be changed between
+/// connections, and nothing calls a system permission API.
 final class SelfTestPermissionProvider: PermissionProvider, @unchecked Sendable {
     let performsRequests = false
     private let lock = NSLock()
     private var screenRecordingState = "unknown"
+    private var accessibilityState = "unknown"
     var screenRecording: String {
         get { lock.lock(); defer { lock.unlock() }; return screenRecordingState }
         set { lock.lock(); screenRecordingState = newValue; lock.unlock() }
     }
+    var accessibility: String {
+        get { lock.lock(); defer { lock.unlock() }; return accessibilityState }
+        set { lock.lock(); accessibilityState = newValue; lock.unlock() }
+    }
     func current() -> [String: String] {
-        ["accessibility": "unknown", "screen_recording": screenRecording, "post_event": "unknown"]
+        ["accessibility": accessibility, "screen_recording": screenRecording, "post_event": "unknown"]
     }
     func request(_ names: [String]) -> [String: String] { current() }
 }
 
-/// A method that needs a permission runs only when it is granted. `capture` needs `screen_recording`.
+/// A method that needs a permission runs only when it is granted. `capture` needs
+/// `screen_recording`; `accessibility` and `accessibility_subtree` need `accessibility`.
 func requirePermission(_ name: String, in set: [String: String]) throws {
     let state = set[name] ?? "unknown"
     if state != "granted" {
@@ -258,10 +265,102 @@ func handleCapture(
     }
 }
 
+func isPlainBool(_ value: Any?) -> Bool? {
+    guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
+        return nil
+    }
+    return number.boolValue
+}
+
+func parsePid(_ object: [String: Any]) throws -> Int32 {
+    guard let pid = isPlainInteger(object["pid"]), (1...2147483647).contains(pid) else {
+        throw AgentError("invalid_params", "`pid` must be a positive 32-bit integer")
+    }
+    return Int32(pid)
+}
+
+/// `pid` and an optional boolean `windows_only`, nothing else. The Rust
+/// `parse_accessibility_params` has the same rules.
+func parseAccessibilityParams(_ params: Any?) throws -> (pid: Int32, windowsOnly: Bool) {
+    guard let object = params as? [String: Any] else {
+        throw AgentError("invalid_params", "params must be an object")
+    }
+    if let extra = object.keys.first(where: { !["pid", "windows_only"].contains($0) }) {
+        throw AgentError("invalid_params", "unknown parameter `\(extra)`")
+    }
+    let pid = try parsePid(object)
+    var windowsOnly = false
+    if let raw = object["windows_only"] {
+        guard let flag = isPlainBool(raw) else {
+            throw AgentError("invalid_params", "`windows_only` must be a boolean")
+        }
+        windowsOnly = flag
+    }
+    return (pid, windowsOnly)
+}
+
+/// `pid`, `source` and `path`, nothing else. The Rust `parse_subtree_params` has the same rules.
+func parseSubtreeParams(_ params: Any?) throws -> (pid: Int32, source: String, path: [Int]) {
+    guard let object = params as? [String: Any] else {
+        throw AgentError("invalid_params", "params must be an object")
+    }
+    if let extra = object.keys.first(where: { !["pid", "source", "path"].contains($0) }) {
+        throw AgentError("invalid_params", "unknown parameter `\(extra)`")
+    }
+    let pid = try parsePid(object)
+    guard let source = object["source"] as? String, ["main", "focused", "windows"].contains(source)
+    else {
+        throw AgentError("invalid_params", "`source` must be main, focused or windows")
+    }
+    guard let items = object["path"] as? [Any], items.count <= 8 else {
+        throw AgentError("invalid_params", "`path` must be an array of at most 8 integers")
+    }
+    var path: [Int] = []
+    for item in items {
+        guard let index = isPlainInteger(item), index < 160 else {
+            throw AgentError("invalid_params", "`path` items must be integers from 0 to 159")
+        }
+        path.append(index)
+    }
+    if source == "windows" && !(path.first.map { $0 < 32 } ?? false) {
+        throw AgentError(
+            "invalid_params", "`path` for source windows must start with a window index from 0 to 31")
+    }
+    return (pid, source, path)
+}
+
+/// Validate, check the permission, then run the backend. A backend never runs without
+/// `accessibility` being granted.
+func handleAccessibility(
+    _ id: String, _ object: [String: Any], subtree: Bool, provider: PermissionProvider,
+    backend: AccessibilityBackend
+) -> String {
+    do {
+        let report: [String: Any]
+        if subtree {
+            let request = try parseSubtreeParams(object["params"])
+            try requirePermission("accessibility", in: provider.current())
+            report = try backend.subtree(pid: request.pid, source: request.source, path: request.path)
+        } else {
+            let request = try parseAccessibilityParams(object["params"])
+            try requirePermission("accessibility", in: provider.current())
+            report = try backend.snapshot(pid: request.pid, windowsOnly: request.windowsOnly)
+        }
+        return okLine(id, report)
+    } catch let error as AgentError {
+        return errorLine(id, error)
+    } catch let failure as AccessibilityFailure {
+        return errorLine(id, AgentError("ax_failed", failure.description))
+    } catch {
+        return errorLine(id, AgentError("ax_failed", "\(error)"))
+    }
+}
+
 /// One request line (without its newline) in, one response line out.
-func handleLine(_ line: String, provider: PermissionProvider, backend: CaptureBackend, testMode: Bool)
-    -> String
-{
+func handleLine(
+    _ line: String, provider: PermissionProvider, backend: CaptureBackend,
+    axBackend: AccessibilityBackend, testMode: Bool
+) -> String {
     if line.utf8.count > maxLineBytes {
         return errorLine(nil, AgentError("invalid_json", "request line is too long"))
     }
@@ -310,6 +409,10 @@ func handleLine(_ line: String, provider: PermissionProvider, backend: CaptureBa
         return handleCapture(
             id, object, includeOffscreen: method == "capture_all_windows", provider: provider,
             backend: backend)
+    case "accessibility", "accessibility_subtree":
+        return handleAccessibility(
+            id, object, subtree: method == "accessibility_subtree", provider: provider,
+            backend: axBackend)
     default:
         return errorLine(id, AgentError("unknown_method", "unknown method `\(method)`"))
     }
@@ -387,7 +490,10 @@ func writeAll(_ fd: Int32, _ data: Data) -> Bool {
     return true
 }
 
-func handleConnection(_ fd: Int32, provider: PermissionProvider, backend: CaptureBackend, testMode: Bool) {
+func handleConnection(
+    _ fd: Int32, provider: PermissionProvider, backend: CaptureBackend,
+    axBackend: AccessibilityBackend, testMode: Bool
+) {
     var timeout = timeval(tv_sec: 30, tv_usec: 0)
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
@@ -413,7 +519,9 @@ func handleConnection(_ fd: Int32, provider: PermissionProvider, backend: Captur
             buffer.removeSubrange(buffer.startIndex...newline)
             let reply: String
             if let line = String(data: lineData, encoding: .utf8) {
-                reply = handleLine(line, provider: provider, backend: backend, testMode: testMode)
+                reply = handleLine(
+                    line, provider: provider, backend: backend, axBackend: axBackend,
+                    testMode: testMode)
             } else {
                 reply = errorLine(nil, AgentError("invalid_json", "the request is not UTF-8"))
             }
@@ -443,8 +551,8 @@ func rejectTooLongLine(_ fd: Int32) {
 /// Returns false when `accept` failed for good, true when `maxConnections` was reached.
 @discardableResult
 func serve(
-    listenFd: Int32, provider: PermissionProvider, backend: CaptureBackend, testMode: Bool,
-    maxConnections: Int?
+    listenFd: Int32, provider: PermissionProvider, backend: CaptureBackend,
+    axBackend: AccessibilityBackend, testMode: Bool, maxConnections: Int?
 ) -> Bool {
     var handled = 0
     while maxConnections == nil || handled < maxConnections! {
@@ -456,7 +564,8 @@ func serve(
             fputs("accept failed (errno \(errno)); the service stops\n", stderr)
             return false
         }
-        handleConnection(fd, provider: provider, backend: backend, testMode: testMode)
+        handleConnection(
+            fd, provider: provider, backend: backend, axBackend: axBackend, testMode: testMode)
         close(fd)
         handled += 1
     }
@@ -551,8 +660,8 @@ func selfTest() -> Never {
     let done = DispatchSemaphore(value: 0)
     Thread.detachNewThread {
         serve(
-            listenFd: listener, provider: provider, backend: FakeCaptureBackend(), testMode: true,
-            maxConnections: 5)
+            listenFd: listener, provider: provider, backend: FakeCaptureBackend(),
+            axBackend: FakeAccessibilityBackend(), testMode: true, maxConnections: 6)
         done.signal()
     }
 
@@ -617,8 +726,28 @@ func selfTest() -> Never {
             line(#"{"version":1,"id":"q","method":"capture","params":{"pid":42,"window_id":7,"image":"\#(deniedPath)","extra":1}}"#),
             line(#"{"version":1,"id":"r","method":"capture_all_windows","params":{"pid":0,"window_id":7,"image":"\#(deniedPath)"}}"#),
             line(#"{"version":1,"id":"s","method":"capture"}"#),
-        ], expecting: 4)
+            line(#"{"version":1,"id":"t","method":"accessibility","params":{"pid":42}}"#),
+            line(#"{"version":1,"id":"u","method":"accessibility_subtree","params":{"pid":42,"source":"main","path":[],"extra":1}}"#),
+            line(#"{"version":1,"id":"v","method":"accessibility","params":{"pid":0}}"#),
+            line(#"{"version":1,"id":"w","method":"accessibility_subtree","params":{"pid":42,"source":"windows","path":[]}}"#),
+            line(#"{"version":1,"id":"x","method":"accessibility","params":{"pid":42,"windows_only":1}}"#),
+            line(#"{"version":1,"id":"y","method":"accessibility_subtree","params":{"pid":42,"source":"main","path":[0]}}"#),
+            line(#"{"version":1,"id":"z","method":"accessibility","params":{"pid":42,"ax_helper":"/x"}}"#),
+        ], expecting: 11)
     if let r = fourth {
+        let axDenied = r[4]["error"] as? [String: Any]
+        check(code(r[4]) == "permission_denied", "accessibility without permission is denied")
+        check(axDenied?["permission"] as? String == "accessibility", "denial names accessibility")
+        check(axDenied?["state"] as? String == "unknown", "accessibility denial reports the state")
+        check(code(r[5]) == "invalid_params", "extra subtree parameter is invalid (before the permission)")
+        check(code(r[6]) == "invalid_params", "accessibility pid 0 is invalid")
+        check(code(r[7]) == "invalid_params", "a windows subtree needs a window index")
+        check(code(r[8]) == "invalid_params", "windows_only must be a boolean")
+        let axSubtreeDenied = r[9]["error"] as? [String: Any]
+        check(code(r[9]) == "permission_denied", "accessibility_subtree without permission is denied")
+        check(axSubtreeDenied?["permission"] as? String == "accessibility" && axSubtreeDenied?["state"] as? String == "unknown",
+            "subtree denial names accessibility and its state")
+        check(code(r[10]) == "invalid_params", "an extra accessibility parameter is invalid (before the permission)")
         let denied = r[0]["error"] as? [String: Any]
         check(code(r[0]) == "permission_denied", "capture without permission is denied")
         check(denied?["permission"] as? String == "screen_recording", "denial names screen_recording")
@@ -631,8 +760,9 @@ func selfTest() -> Never {
     }
     check(!FileManager.default.fileExists(atPath: deniedPath), "no file is created when the permission is missing")
 
-    // Connection 5: with the permission granted, the fake backend writes a synthetic PNG.
+    // Connection 5: with the permissions granted, the fake backends answer.
     provider.screenRecording = "granted"
+    provider.accessibility = "granted"
     let shotPath = directory + "/shot.png"
     let allPath = directory + "/all.png"
     let keptPath = directory + "/kept.png"
@@ -647,8 +777,29 @@ func selfTest() -> Never {
             line(#"{"version":1,"id":"d","method":"capture","params":{"pid":42,"window_id":4242,"image":"\#(missingPath)"}}"#),
             line(#"{"version":1,"id":"e","method":"capture","params":{"pid":42,"window_id":7,"image":"\#(keptPath)"}}"#),
             line(#"{"version":1,"id":"f","method":"describe"}"#),
-        ], expecting: 6)
+            line(#"{"version":1,"id":"g","method":"accessibility","params":{"pid":42}}"#),
+            line(#"{"version":1,"id":"h","method":"accessibility","params":{"pid":42,"windows_only":true}}"#),
+            line(#"{"version":1,"id":"i","method":"accessibility","params":{"pid":4242}}"#),
+            line(#"{"version":1,"id":"j","method":"accessibility_subtree","params":{"pid":42,"source":"main","path":[0,1]}}"#),
+            line(#"{"version":1,"id":"k","method":"accessibility_subtree","params":{"pid":42,"source":"focused","path":[99]}}"#),
+        ], expecting: 11)
     if let r = fifth {
+        let axFull = r[6]["result"] as? [String: Any]
+        check(r[6]["ok"] as? Bool == true && axFull?["pid"] as? Int == 42, "accessibility succeeds with the permission")
+        check(axFull?["tree_scope"] as? String == "full_bounded_tree", "accessibility reports the full tree scope")
+        check((axFull?["windows"] as? [Any])?.count == 1, "accessibility reports one window")
+        check(axFull?["action_allowed"] as? Bool == false, "accessibility never allows actions")
+        check(axFull?["cg_window_binding"] as? String == "unverified", "accessibility reports an unverified window binding")
+        let axWindows = r[7]["result"] as? [String: Any]
+        check(axWindows?["tree_scope"] as? String == "windows_only", "windows_only is honored")
+        check(code(r[8]) == "ax_failed", "a backend failure is ax_failed")
+        check((r[8]["error"] as? [String: Any])?["message"] as? String == "process_unavailable: process is not a running application or its start time is unavailable",
+            "ax_failed carries the status and the reason")
+        let axTree = r[9]["result"] as? [String: Any]
+        check(r[9]["ok"] as? Bool == true && axTree?["path"] as? [Int] == [0, 1] && axTree?["source"] as? String == "main",
+            "accessibility_subtree echoes the request")
+        check(axTree?["scope"] as? String == "read_only_subtree_unverified", "subtree scope is unverified")
+        check(code(r[10]) == "ax_failed", "an unavailable subtree is ax_failed")
         let result = r[0]["result"] as? [String: Any]
         check(r[0]["ok"] as? Bool == true, "capture succeeds with the permission")
         check(result?["window_id"] as? Int == 7 && result?["owner_pid"] as? Int == 42, "capture echoes the window")
@@ -672,15 +823,39 @@ func selfTest() -> Never {
     check(FileManager.default.contents(atPath: keptPath) == Data("keep".utf8), "the existing file is unchanged")
     check(!FileManager.default.fileExists(atPath: missingPath), "no file is created for a missing window")
 
-    check(done.wait(timeout: .now() + 10) == .success, "service stopped after five connections")
+    // Connection 6: each method checks its own permission. `accessibility` is denied while
+    // `screen_recording` stays granted.
+    provider.accessibility = "denied"
+    let sixthPath = directory + "/sixth.png"
+    let sixth = clientExchange(
+        path: socketPath,
+        lines: [
+            line(#"{"version":1,"id":"a","method":"accessibility","params":{"pid":42}}"#),
+            line(#"{"version":1,"id":"b","method":"accessibility_subtree","params":{"pid":42,"source":"main","path":[]}}"#),
+            line(#"{"version":1,"id":"c","method":"capture","params":{"pid":42,"window_id":7,"image":"\#(sixthPath)"}}"#),
+        ], expecting: 3)
+    if let r = sixth {
+        let denied = r[0]["error"] as? [String: Any]
+        check(code(r[0]) == "permission_denied", "accessibility is denied when its permission is denied")
+        check(denied?["permission"] as? String == "accessibility" && denied?["state"] as? String == "denied",
+            "the denial names accessibility and its state")
+        check(code(r[1]) == "permission_denied", "the subtree is denied too")
+        check(r[2]["ok"] as? Bool == true, "capture still works with screen_recording granted")
+    } else {
+        failures.append("connection 6 failed")
+    }
+
+    for failure in accessibilitySelfCheck() { failures.append("accessibility self-check: \(failure)") }
+
+    check(done.wait(timeout: .now() + 10) == .success, "service stopped after six connections")
     close(listener)
-    for path in [shotPath, allPath, keptPath] { unlink(path) }
+    for path in [shotPath, allPath, keptPath, sixthPath] { unlink(path) }
     unlink(socketPath)
     // `exit` does not run `defer`, so the directory is removed explicitly.
     check(rmdir(directory) == 0, "temporary directory removed")
 
     if failures.isEmpty {
-        print("ReachAgent self-test passed; no screen capture, no permission prompt, no input")
+        print("ReachAgent self-test passed; no screen capture, no accessibility read, no permission prompt, no input")
         exit(0)
     }
     for failure in failures { fputs("self-test failed: \(failure)\n", stderr) }
@@ -709,10 +884,12 @@ struct ReachAgent {
             let listener = try makeListener(path: path)
             let provider: PermissionProvider = testMode ? TestPermissionProvider() : SystemPermissionProvider()
             let backend: CaptureBackend = testMode ? FakeCaptureBackend() : SystemCaptureBackend()
+            let axBackend: AccessibilityBackend =
+                testMode ? FakeAccessibilityBackend() : SystemAccessibilityBackend()
             if !testMode { prepareScreenCapture() }
             let stoppedNormally = serve(
-                listenFd: listener, provider: provider, backend: backend, testMode: testMode,
-                maxConnections: nil)
+                listenFd: listener, provider: provider, backend: backend, axBackend: axBackend,
+                testMode: testMode, maxConnections: nil)
             if !stoppedNormally {
                 close(listener)
                 unlink(path)

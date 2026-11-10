@@ -2,7 +2,7 @@
 
 ReachAgent 是 reach 之後要用固定身分的 App 執行的小服務。需要系統權限的動作（螢幕錄製、輔助使用）交給它，這樣權限算在 App 上，而不是算在 terminal 或 agent 的 shell 上（背景見 [BUILD.md](BUILD.md) 的「權限與簽章」）。
 
-目前有協定、服務骨架（issue #33）與視窗擷取（#35）：App 包裝與簽章是 #34，無障礙快照是 #39，`cu-agent` 的路由是 #36。服務不讀無障礙樹、不送任何輸入事件，啟動時也不會要求任何權限；只有權限已是 `granted` 時，`capture` 與 `capture_all_windows` 才會擷取指定的單一視窗。
+目前有協定、服務骨架（issue #33）、視窗擷取（#35）與無障礙快照（#39）：App 包裝與簽章是 #34，`cu-agent` 的路由是 #36。服務不送任何輸入事件，啟動時也不會要求任何權限；只有對應權限已是 `granted` 時，`capture` 與 `capture_all_windows` 才會擷取指定的單一視窗，`accessibility` 與 `accessibility_subtree` 才會讀取指定行程的無障礙樹（唯讀）。
 
 ## 啟動與自我測試
 
@@ -14,8 +14,8 @@ target/debug/ReachAgent --self-test
 
 - `sh build-agent.sh` 建置 `target/debug/ReachAgent` 並執行 `--self-test`。
 - `--serve --socket <路徑>`：監聽 Unix domain socket。路徑必須是絕對路徑、長度不超過 100 位元組，其父目錄必須屬於目前使用者且其他人不可寫。路徑已存在時，只有它是自己的 socket 才會被取代；其他檔案一律不動，並以 `path_not_socket` 結束。socket 檔的權限是 0600。
-- `--test-mode`：不呼叫任何系統權限 API，三種權限固定回 `unknown`，`request_permissions` 什麼都不要求；因為 `screen_recording` 是 `unknown`，`capture` 與 `capture_all_windows` 一律回 `permission_denied`。CI 使用這個模式。
-- `--self-test`：在暫時目錄的 socket 上以測試模式啟動服務，涵蓋所有方法與錯誤情境、超長行、目錄與檔案權限、不覆蓋既有檔案，再清除。擷取只用假後端（合成的 2×2 PNG），並在測試中把 `screen_recording` 暫時設為 `granted`。不需要任何權限，也不擷取螢幕。
+- `--test-mode`：不呼叫任何系統權限 API，三種權限固定回 `unknown`，`request_permissions` 什麼都不要求；因為 `screen_recording` 與 `accessibility` 都是 `unknown`，`capture`、`capture_all_windows`、`accessibility` 與 `accessibility_subtree` 一律回 `permission_denied`。CI 使用這個模式。
+- `--self-test`：在暫時目錄的 socket 上以測試模式啟動服務，涵蓋所有方法與錯誤情境、超長行、目錄與檔案權限、不覆蓋既有檔案，再清除。擷取只用假後端（合成的 2×2 PNG），無障礙只用假後端（合成的報告），並在測試中把 `screen_recording` 與 `accessibility` 暫時設為 `granted` 或 `denied`；另對移植的純函式做自我檢查。不需要任何權限，不擷取螢幕，也不讀其他行程的無障礙樹。
 
 服務一次處理一條連線，只接受與服務同一個使用者的連線（`getpeereid`），其他使用者收到 `peer_uid_mismatch` 後連線關閉。每條連線的讀取與寫入逾時各為 30 秒。
 
@@ -44,6 +44,8 @@ target/debug/ReachAgent --self-test
 | `request_permissions` | `{"permissions":["accessibility","screen_recording"]}` | `requested`（實際要求的名稱）與 `permissions`（三種狀態） |
 | `capture` | `{"pid":<整數>,"window_id":<整數>,"image":"<絕對 .png 路徑>"}` | 擷取報告（見下），只在螢幕上的視窗中比對 |
 | `capture_all_windows` | 同 `capture` | 同 `capture`，但在所有視窗（含不在螢幕上的）中比對；`window_scope` 為 `all_window_candidates` |
+| `accessibility` | `{"pid":<整數>,"windows_only":<布林，可省略>}` | 行程的 AX 視窗快照（見下） |
+| `accessibility_subtree` | `{"pid":<整數>,"source":"main"、"focused" 或 "windows","path":[<整數>,…]}` | 單一子樹的快照（見下） |
 
 只有明確呼叫 `request_permissions` 才會向系統要求權限。`post_event` 不能要求（輸入維持停用，見 issue #5），含它的請求回 `not_requestable`。
 
@@ -56,6 +58,18 @@ target/debug/ReachAgent --self-test
 - result 欄位：`window_id`、`owner_pid`、`window_frame_points`、`filter_content_rect_points`（`x`、`y`、`width`、`height`）、`point_pixel_scale`、`image_width`、`image_height`、`capture_start_uptime_ns`、`capture_end_uptime_ns`、`capture_end_unix_seconds`、`image_path`、`capture_type`（`desktop_independent_window`）、`window_scope`、`onscreen_before`、`onscreen_after`、`occlusion_checked`（固定 `false`，沒有檢查遮擋）。欄位與舊的單張擷取 helper 相同，不含 `image_sha256`：雜湊與證據檔仍由 Rust 端依檔案計算（#36）。Rust 端的 `check_capture_result` 核對結果與請求一致。
 - 真機擷取（`SystemCaptureBackend` 實際運作）尚未驗證：需要使用者建立憑證並授予螢幕錄製（issue #16、#21）。目前只有假後端的離線測試。
 
+### 無障礙快照
+
+- `accessibility` 的 params 只能有 `pid`（1 到 2147483647 的 JSON 整數）與選用的 `windows_only`（JSON 布林，預設 `false`）。`accessibility_subtree` 的 params 只能有 `pid`、`source`（`main`、`focused` 或 `windows`）與 `path`（最多 8 個 0 到 159 的整數，每個是往下一層的子節點索引；`source` 為 `windows` 時第一個索引是視窗索引，必須在 0 到 31，因此 `path` 不可為空）。缺少、多出、型別錯誤或超出範圍都回 `invalid_params`，且先於權限檢查。
+- 服務先檢查 `accessibility`：不是 `granted` 就回 `permission_denied`（`error.permission` 為 `accessibility`），這時不呼叫後端。服務自己不要求權限，也不彈窗；兩種權限互相獨立。
+- 後端只讀：使用 `AXUIElementCopyAttributeValue` 等讀取函式，不執行 AX 動作、不設定屬性、不送輸入事件。節點數上限 160、深度上限 6、單一字串 240 字元、動作名稱 32 個、視窗 32 個、整體 5 秒預算；超過時 `truncated` 為 `true`。
+- `accessibility` 的 result：`schema_version`（1）、`status`（`ok`）、`pid`、`process_start_unix_seconds`、`process_start_source`、`bundle_id`、`executable`、`scope`（`process_ax_windows`）、`tree_scope`（`windows_only` 或 `full_bounded_tree`）、`cg_window_binding`（固定 `unverified`）、`window_count_reported`、`node_count`、`truncated`、`action_allowed`（固定 `false`）、`windows`（最多 32 個）與 `fallback`（`null` 或物件）。AX 視窗與 `capture` 的 `window_id` 之間的對應尚未驗證，所以 `cg_window_binding` 固定為 `unverified`。
+- `accessibility_subtree` 的 result：同樣有 `schema_version`、`status`、`pid`、行程啟動時間，另有 `source`、`path`（與請求相同）、`node`、`node_count`、`truncated`、`scope`（`read_only_subtree_unverified`）、`cg_window_binding` 與 `action_allowed`。
+- 後端失敗（行程不存在或已改變、AX 視窗讀不到、子樹路徑無效等）回 `ax_failed`，`message` 為 `<狀態碼>: <原因>`，例如 `process_unavailable: …`。
+- 每次呼叫都重新讀取無障礙樹，不保證兩次呼叫之間同一個 `path` 指向同一個元素。結果只是唯讀的觀察，不授權任何操作。
+- Rust 端的 `check_accessibility_result` 與 `check_subtree_result` 核對結果與請求一致。
+- 真機無障礙讀取（`SystemAccessibilityBackend` 實際運作）尚未驗證：需要使用者建立憑證並授予輔助使用（issue #16、#21）。目前只有假後端的離線測試，也尚未驗證主執行緒阻塞在 accept 時 AX 讀取的行為。
+
 ## 錯誤碼
 
 | code | 何時 |
@@ -64,11 +78,12 @@ target/debug/ReachAgent --self-test
 | `missing_field` | 缺 `id`、`version` 或 `method`，或型別不對 |
 | `version_mismatch` | `version` 不是 1 |
 | `unknown_method` | 不在上表的方法 |
-| `invalid_params` | `request_permissions` 的 `permissions` 缺少、為空、型別錯誤、名稱未知或重複；`capture`、`capture_all_windows` 的 params 缺少、多出、型別錯誤或超出範圍 |
+| `invalid_params` | `request_permissions` 的 `permissions` 缺少、為空、型別錯誤、名稱未知或重複；`capture`、`capture_all_windows`、`accessibility`、`accessibility_subtree` 的 params 缺少、多出、型別錯誤或超出範圍 |
 | `not_requestable` | 要求 `post_event` |
 | `peer_uid_mismatch` | 對端不是同一個使用者 |
-| `permission_denied` | `capture`、`capture_all_windows` 在 `screen_recording` 不是 `granted` 時回傳；之後的 AX 方法（#39）會用到 `accessibility` |
+| `permission_denied` | `capture`、`capture_all_windows` 在 `screen_recording` 不是 `granted` 時回傳；`accessibility`、`accessibility_subtree` 在 `accessibility` 不是 `granted` 時回傳 |
 | `capture_failed` | 擷取失敗：視窗找不到或不唯一、幾何或是否在螢幕上在擷取期間改變、尺寸不支援、輸出檔已存在或無法建立、逾時 30 秒、系統低於 macOS 14 |
+| `ax_failed` | 無障礙讀取失敗：行程不存在或在讀取期間改變、AX 視窗讀不到或型別不對、子樹路徑無效；`message` 為 `<狀態碼>: <原因>` |
 
 缺少權限時不降級：方法回 `permission_denied`，並指出是哪一項權限與目前狀態。
 
