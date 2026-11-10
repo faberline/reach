@@ -26,6 +26,8 @@ use std::{
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 
+#[cfg(unix)]
+pub mod agent_client;
 pub mod agent_protocol;
 pub mod ax_cg;
 pub mod calibration;

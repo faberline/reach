@@ -52,7 +52,7 @@ Swift helper 輸出在 `target/debug/`。建置成功不代表已取得權限。
 
 ## 權限
 
-螢幕錄製與輔助使用等權限由 macOS 授予給**App 的簽章身分**，不是授予給 Reach 原始碼。從 terminal 或 agent 的 shell 直接執行時，權限會被算到上層程序；ad-hoc 簽章的 App 每次重新建置都會掉授權。Reach 不會變更任何系統權限。設計目標（尚未實作）：缺少權限時回報 unknown／denied，不靜默降級。設計備註見 [docs/BUILD.md](docs/BUILD.md)。
+螢幕錄製與輔助使用等權限由 macOS 授予給**App 的簽章身分**，不是授予給 Reach 原始碼。從 terminal 或 agent 的 shell 直接執行時，權限會被算到上層程序；ad-hoc 簽章的 App 每次重新建置都會掉授權。Reach 不會變更任何系統權限。`cu-agent` 的 `capture`、`capture_all_windows`、`accessibility`、`accessibility_subtree`（不帶 helper 欄位時）會交給 ReachAgent App；App 沒有執行時回報 `agent_unavailable`，缺少權限時回報 `permission_denied`，不靜默降級（見 [docs/AGENT-CLI.md](docs/AGENT-CLI.md)；真機行為尚未驗證）。設計備註見 [docs/BUILD.md](docs/BUILD.md)。
 
 ## 來源與歷史證據
 

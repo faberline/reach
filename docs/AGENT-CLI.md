@@ -61,6 +61,23 @@ JSON
 
 回覆包含 `protocol`、`id`、`method`、`status`、`action_allowed: false` 和 `result`。`ok` 以狀態碼 0 結束，只表示唯讀呼叫完成。`unknown` 或 `unsupported` 以狀態碼 3 結束。`observation_incomplete` 或 `error` 以狀態碼 1 結束，須檢查原因及可能保留的證據。結果不能授權操作。
 
+## 經由 ReachAgent App 的路徑
+
+`capture`、`capture_all_windows`、`accessibility`、`accessibility_subtree` 四個方法，在請求**沒有** `capture_helper` 也**沒有** `ax_helper` 時，改由 ReachAgent App（見 [ReachAgent 服務協定](AGENT-SERVICE.md)）處理，權限因此算在 App 的簽章身分上。只要請求帶任一個 helper 欄位，就走上面原本的 helper 路徑，行為不變。
+
+```sh
+printf '%s\n' '{"id":"ax-1","method":"accessibility","pid":12345}' | target/debug/cu-agent
+printf '%s\n' '{"id":"cap-1","method":"capture","pid":12345,"window_id":678,"image":"/absolute/new.png"}' | target/debug/cu-agent
+```
+
+- 欄位：`capture` 與 `capture_all_windows` 只有 `pid`、`window_id`、`image`；`accessibility` 只有 `pid` 與選用的 `windows_only`；`accessibility_subtree` 只有 `pid`、`source`、`path`。`describe` 的 `agent_fields` 與 `agent_optional_fields` 列出這些欄位。多出、缺少或型別錯誤的欄位一律拒絕，且在連線之前就拒絕。
+- Socket 路徑：環境變數 `REACH_AGENT_SOCKET`（絕對路徑）；未設定時為 `$HOME/.reach/agent.sock`。路徑最長 100 位元組；路徑無效（不是絕對路徑、太長、沒有 `HOME`）是設定錯誤，回報 `error`、狀態碼 1，不是 `agent_unavailable`。`cu-agent` 不建立目錄、不啟動 App；預設目錄 `~/.reach` 由使用者自己建立（`mkdir -m 700 ~/.reach`），它必須屬於使用者本人且其他人不可寫，否則服務啟動時會拒絕。
+- 回覆：App 回傳的報告原樣放在 `result`。`capture` 與 `capture_all_windows` 另外加上 `image_sha256`（`cu-agent` 讀取該 PNG 計算）。`cu-agent` 會用 `check_*_result` 核對報告與請求一致，不一致回報 `error`。
+- 狀態：`accessibility` 成功為 `ok`、狀態碼 0；`capture`、`capture_all_windows`、`accessibility_subtree` 成功為 `unknown`、狀態碼 3（視窗綁定與內容仍未驗證）；App 回報錯誤（例如 `permission_denied`）為 `error`、狀態碼 1，`result.agent_error` 帶 `code`、`message` 與（若有）`permission`、`state`。
+- App 沒有執行：回報 `agent_unavailable`、狀態碼 3，`result` 有 `reason`、`socket`、`start` 與 `fallback: "none"`。`start` 是給人看的啟動指令，形如 `open -a ReachAgent --args --serve --socket <路徑>`；Reach 不會自己啟動 App，也**不會**退回 helper 路徑或使用 terminal 的權限。
+- `describe` 的 `agent` 欄位回報 App 狀態：`running`（含 `app_version`、`protocol_version`、`test_mode` 與三種權限）、`unavailable` 或 `error`。它只呼叫 App 的 `describe` 與 `permissions`，不要求任何權限。
+- 真機行為尚未驗證：需要使用者建立憑證並授予權限（issue #16、#21）。目前只有假 socket 的離線測試。
+
 呼叫者提供的 helper 路徑會被執行；只可使用受信任的執行檔。此 CLI 不驗證執行檔來源或雜湊，也不能防止它們被替換。它不證明目標沒有遮擋、座標已校準，或輸入不會影響游標與焦點。安全背景輸入未驗證前，不得將回覆轉成點擊或按鍵。
 
 AX 身分與快照 helper 的上限為 15 秒；擷取 helper 與遊戲 observer 的上限為 30 秒。輸出各限制 4 MiB。逾時時嘗試終止 helper 的程序群組，並回報錯誤。已離開群組的子程序可能繼續執行；若主程序先結束但後代仍持有輸出管道，逾時不保證清理後代。輸出管道採非阻塞讀取；超過期限會停止讀取。這不保證後代程序已結束。雜湊等其他子程序仍沒有此上限。呼叫端須檢查殘留程序和輸出檔，不得將逾時視為安全完成。

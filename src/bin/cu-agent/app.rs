@@ -1,5 +1,5 @@
 //! One read-only computer-use JSON request per process. Never sends input.
-use mac_computer_use::{observe_with_evidence, Backend, MacBackend, Target};
+use mac_computer_use::{agent_client, observe_with_evidence, Backend, MacBackend, Target};
 use serde_json::{json, Value};
 use std::{
     fs::OpenOptions,
@@ -169,11 +169,109 @@ fn describe() -> Value {
       "warning":"helper executable paths are trusted caller inputs; inspect binaries and permissions before use",
       "safety":"no response authorizes input; action never posts an event"})
 }
+/// `describe` plus the ReachAgent route: which fields skip the helpers, and the App's state.
+fn describe_with_agent(agent: Value) -> Value {
+    let mut d = describe();
+    for (method, fields, optional) in [
+        ("capture", json!(["pid", "window_id", "image"]), None),
+        (
+            "capture_all_windows",
+            json!(["pid", "window_id", "image"]),
+            None,
+        ),
+        (
+            "accessibility",
+            json!(["pid"]),
+            Some(json!(["windows_only"])),
+        ),
+        (
+            "accessibility_subtree",
+            json!(["pid", "source", "path"]),
+            None,
+        ),
+    ] {
+        if let Some(entry) = d["methods"][method].as_object_mut() {
+            entry.insert("agent_fields".into(), fields);
+            if let Some(optional) = optional {
+                entry.insert("agent_optional_fields".into(), optional);
+            }
+        }
+    }
+    d["agent"] = agent;
+    d
+}
+fn agent_status() -> Value {
+    match agent_client::default_socket_path() {
+        Ok(socket) => agent_client::app_status(Ok(&socket)),
+        Err(reason) => agent_client::app_status(Err(&reason)),
+    }
+}
+/// The four routable methods without helper keys go to the ReachAgent socket.
+fn routed(v: &Value, id: &str, method: &str) -> ExitCode {
+    let socket = match agent_client::default_socket_path() {
+        Ok(socket) => socket,
+        Err(reason) => {
+            // A configuration error, not an App that is missing: retrying cannot help.
+            return emit_agent(id, method, "error", json!({"reason":reason}));
+        }
+    };
+    match agent_client::route(v, &socket) {
+        agent_client::Routed::Done { status, mut result } => {
+            if matches!(method, "capture" | "capture_all_windows") {
+                let sha = result["image_path"]
+                    .as_str()
+                    .ok_or_else(|| "agent result has no image_path".to_string())
+                    .and_then(|p| mac_computer_use::png_sha256(std::path::Path::new(p)));
+                match sha {
+                    Ok(hash) => result["image_sha256"] = json!(hash),
+                    Err(reason) => {
+                        return emit_agent(
+                            id,
+                            method,
+                            "error",
+                            json!({"reason":format!("image_sha256: {reason}")}),
+                        )
+                    }
+                }
+            }
+            emit_agent(id, method, status, result)
+        }
+        agent_client::Routed::Unavailable { reason } => emit_agent(
+            id,
+            method,
+            "agent_unavailable",
+            json!({
+                "reason":reason,
+                "socket":socket.display().to_string(),
+                "start":agent_client::start_hint(&socket),
+                "fallback":"none"
+            }),
+        ),
+        agent_client::Routed::Failed {
+            reason,
+            agent_error,
+        } => {
+            let mut result = json!({"reason":reason});
+            if let Some(error) = agent_error {
+                result["agent_error"] = error;
+            }
+            emit_agent(id, method, "error", result)
+        }
+    }
+}
+fn emit_agent(id: &str, method: &str, status: &str, result: Value) -> ExitCode {
+    println!("{}", response(Some(id), Some(method), status, result));
+    match status {
+        "ok" => ExitCode::SUCCESS,
+        "unknown" | "unsupported" | "agent_unavailable" => ExitCode::from(3),
+        _ => ExitCode::FAILURE,
+    }
+}
 fn execute<B: Backend>(v: &Value, backend: &B) -> Result<(&'static str, Value), String> {
     match text(v, "method")? {
         "describe" => {
             fields(v, &[])?;
-            Ok(("ok", describe()))
+            Ok(("ok", describe_with_agent(agent_status())))
         }
         "simulate_input" | "preview_native_input" | "preview_tagged_input" => {
             if v["method"] == "preview_tagged_input" {
@@ -871,6 +969,11 @@ pub fn main() -> ExitCode {
             )
         );
         return ExitCode::FAILURE;
+    }
+    if agent_client::is_routed(&v) {
+        if let (Some(id), Some(method)) = (id, method) {
+            return routed(&v, id, method);
+        }
     }
     let result = (|| -> Result<(&'static str, Value), String> {
         // Unused placeholders are never executed by describe, action, or windows.

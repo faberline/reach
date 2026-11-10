@@ -20,7 +20,7 @@ printf '%s\n' '{"id":"check","method":"describe"}' | target/debug/cu-agent
 cargo test --locked
 ```
 
-`describe` 回報支援的單次 JSON 呼叫。詳見 [CLI 文件](AGENT-CLI.md)。ReachAgent 服務（協定、視窗擷取與無障礙快照）的協定見 [ReachAgent 服務協定](AGENT-SERVICE.md)。helper 路徑與輸出路徑必須使用呼叫者目前環境中的絕對路徑。不要沿用其他機器的範例路徑。
+`describe` 回報支援的單次 JSON 呼叫。詳見 [CLI 文件](AGENT-CLI.md)。ReachAgent 服務（協定、視窗擷取與無障礙快照）的協定見 [ReachAgent 服務協定](AGENT-SERVICE.md)；`cu-agent` 如何把不帶 helper 欄位的擷取與無障礙請求交給 App，見 [CLI 文件](AGENT-CLI.md) 的「經由 ReachAgent App 的路徑」。helper 路徑與輸出路徑必須使用呼叫者目前環境中的絕對路徑。不要沿用其他機器的範例路徑。
 
 目前框架提供唯讀視窗、無障礙、截圖、OCR 與證據；結果需要 Agent 覆核。背景輸入、游標隔離、焦點隔離及圖片到視窗的座標尚未驗證。一般操作維持停用。
 
@@ -52,6 +52,8 @@ CI 只有一個 workflow（`.github/workflows/ci.yml`，名稱 `ci`），依 aw 
 macOS 的 TCC 權限（Accessibility、Screen Recording、事件送出）綁在 App 的簽章身分上。直接從 terminal 或 agent 的 shell 執行 CLI 時，權限會被算到上層程序（terminal、agent）。ad-hoc 簽章的 App 每次重新建置都會改變 cdhash，使用者必須重新授權，因此**重新建置會掉授權**。未來需要權限的動作應交給有固定 bundle id（建議 `dev.faberline.reach.*`）與穩定簽章的獨立 helper App。三種權限須分開回報：Accessibility、Screen Recording（`CGPreflightScreenCaptureAccess`）、事件送出（`CGPreflightPostEventAccess`）；缺任一項回報 unknown／denied，不得靜默降級。
 
 ReachAgent 服務（見 [ReachAgent 服務協定](AGENT-SERVICE.md)）就是這個 helper App：bundle id `dev.faberline.reach.agent`、`LSUIElement`（沒有 Dock 圖示）、`ReachAgent-Info.plist` 為三種權限各有用途說明。`sh build-agent-app.sh` 建置、簽章並安裝到 `~/Applications/ReachAgent.app`；`sh build-agent-app.sh --adhoc` 只在暫時目錄建置並做 ad-hoc 簽章、不安裝，CI 使用這個模式。
+
+`cu-agent` 的 `capture`、`capture_all_windows`、`accessibility`、`accessibility_subtree`（不帶 helper 欄位時）現在經由這個 App 取得權限；App 沒有執行時回報 `agent_unavailable`，不退回 terminal 的權限（見 [CLI 文件](AGENT-CLI.md)）。
 
 建立本機憑證與安裝由使用者自己做；腳本與 Reach 絕不建立、匯入或信任憑證，也不改鑰匙圈與權限：
 

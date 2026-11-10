@@ -7,8 +7,16 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
+/// Hermetic by default: the agent socket points at a path where nothing can listen.
 fn invoke(bytes: &[u8]) -> (i32, Value) {
+    invoke_with_env(
+        bytes,
+        &[("REACH_AGENT_SOCKET", "/nonexistent/reach-agent.sock")],
+    )
+}
+fn invoke_with_env(bytes: &[u8], env: &[(&str, &str)]) -> (i32, Value) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_cu-agent"))
+        .envs(env.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -379,4 +387,288 @@ fn session_status_rejects_unsafe_or_missing_flags() {
         assert_eq!(result["action_allowed"], false);
     }
     fs::remove_dir_all(d).unwrap();
+}
+
+#[cfg(unix)]
+mod agent_route {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader},
+        os::unix::net::UnixListener,
+        path::Path,
+        thread::JoinHandle,
+    };
+
+    // A valid 1×1 RGBA PNG and its SHA-256.
+    const PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x60,
+        0x60, 0x60, 0xf8, 0x0f, 0x00, 0x01, 0x04, 0x01, 0x00, 0x5f, 0xe5, 0xc3, 0x4b, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    const PNG_SHA256: &str = "abc58d5127d7cdf313beb9ec8ee839860a9c6bfbc48c8b8eb6a3f7d8bb63de6f";
+
+    /// A short directory: socket paths are limited to 100 bytes.
+    fn short_dir() -> PathBuf {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let p = std::env::temp_dir().join(format!(
+            "ra{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&p).unwrap();
+        p
+    }
+
+    /// Serves one reply per entry, in order, and returns the request lines it saw.
+    fn serve(socket: &Path, replies: Vec<Value>) -> JoinHandle<Vec<Value>> {
+        let listener = UnixListener::bind(socket).unwrap();
+        std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for reply in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let mut reply = reply;
+                reply["id"] = request["id"].clone();
+                stream.write_all(format!("{reply}\n").as_bytes()).unwrap();
+                seen.push(request);
+            }
+            seen
+        })
+    }
+
+    fn ok(result: Value) -> Value {
+        json!({"version": 1, "id": null, "ok": true, "result": result})
+    }
+
+    fn accessibility_report() -> Value {
+        json!({
+            "schema_version": 1, "status": "ok", "pid": 42,
+            "process_start_unix_seconds": 1.0,
+            "process_start_source": "kernel_sysctl_kern_proc",
+            "bundle_id": null, "executable": null,
+            "scope": "process_ax_windows", "tree_scope": "full_bounded_tree",
+            "cg_window_binding": "unverified", "window_count_reported": 1,
+            "node_count": 1, "truncated": false, "action_allowed": false,
+            "windows": [{
+                "path": [0], "index": 0, "owner_pid": 42, "role": "AXWindow",
+                "title": "Fake", "actions": [],
+                "frame": {"x": 0, "y": 0, "width": 2, "height": 2}, "children": []
+            }],
+            "fallback": null
+        })
+    }
+
+    fn capture_report(image: &str) -> Value {
+        json!({
+            "window_id": 7, "owner_pid": 42,
+            "window_frame_points": {"x": 0.0, "y": 0.0, "width": 2.0, "height": 2.0},
+            "filter_content_rect_points": {"x": 0.0, "y": 0.0, "width": 2.0, "height": 2.0},
+            "point_pixel_scale": 1.0, "image_width": 2, "image_height": 2,
+            "capture_start_uptime_ns": 1, "capture_end_uptime_ns": 2,
+            "capture_end_unix_seconds": 0.0, "image_path": image,
+            "capture_type": "desktop_independent_window",
+            "window_scope": "onscreen_candidates",
+            "onscreen_before": true, "onscreen_after": true, "occlusion_checked": false
+        })
+    }
+
+    fn with_socket(socket: &Path, request: &Value) -> (i32, Value) {
+        invoke_with_env(
+            request.to_string().as_bytes(),
+            &[("REACH_AGENT_SOCKET", socket.to_str().unwrap())],
+        )
+    }
+
+    #[test]
+    fn agent_route_forwards_accessibility_to_the_socket() {
+        let d = short_dir();
+        let socket = d.join("s.sock");
+        let server = serve(&socket, vec![ok(accessibility_report())]);
+        let request = json!({"id":"a1","method":"accessibility","pid":42});
+        let (code, v) = with_socket(&socket, &request);
+        assert_eq!(code, 0);
+        assert_eq!(v["protocol"], "mac-computer-use-agent-v1");
+        assert_eq!(v["id"], "a1");
+        assert_eq!(v["method"], "accessibility");
+        assert_eq!(v["status"], "ok");
+        assert_eq!(v["action_allowed"], false);
+        assert_eq!(v["result"], accessibility_report());
+        let seen = server.join().unwrap();
+        assert_eq!(seen[0]["method"], "accessibility");
+        assert_eq!(seen[0]["params"], json!({"pid": 42}));
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn agent_route_capture_adds_the_image_hash() {
+        let d = short_dir();
+        let socket = d.join("s.sock");
+        let image = d.join("frame.png");
+        fs::write(&image, PNG).unwrap();
+        let image_text = image.to_str().unwrap();
+        let server = serve(&socket, vec![ok(capture_report(image_text))]);
+        let request =
+            json!({"id":"c1","method":"capture","pid":42,"window_id":7,"image":image_text});
+        let (code, v) = with_socket(&socket, &request);
+        assert_eq!(code, 3);
+        assert_eq!(v["status"], "unknown");
+        assert_eq!(v["action_allowed"], false);
+        assert_eq!(v["result"]["image_sha256"], PNG_SHA256);
+        let mut report = v["result"].clone();
+        report.as_object_mut().unwrap().remove("image_sha256");
+        assert_eq!(report, capture_report(image_text));
+        server.join().unwrap();
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn agent_route_without_the_app_is_unavailable() {
+        let d = short_dir();
+        let socket = d.join("s.sock");
+        let image = d.join("frame.png");
+        let image_text = image.to_str().unwrap();
+        let requests = [
+            json!({"id":"u1","method":"accessibility","pid":42}),
+            json!({"id":"u2","method":"capture","pid":42,"window_id":7,"image":image_text}),
+            json!({"id":"u3","method":"accessibility_subtree","pid":42,
+                   "source":"main","path":[0]}),
+        ];
+        for request in requests {
+            let (code, v) = with_socket(&socket, &request);
+            assert_eq!(code, 3, "{request}");
+            assert_eq!(v["status"], "agent_unavailable");
+            assert_eq!(v["action_allowed"], false);
+            assert_eq!(v["result"]["fallback"], "none");
+            assert_eq!(v["result"]["socket"], socket.to_str().unwrap());
+            assert!(v["result"]["start"]
+                .as_str()
+                .unwrap()
+                .starts_with("open -a ReachAgent"));
+        }
+        assert!(!socket.exists(), "cu-agent must not create the socket");
+        assert!(!image.exists(), "no image without the App");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn agent_route_with_an_invalid_socket_path_is_an_error() {
+        let request = json!({"id":"p1","method":"accessibility","pid":42});
+        let long = format!("/{}", "a".repeat(120));
+        for path in ["relative.sock", long.as_str()] {
+            let (code, v) = invoke_with_env(
+                request.to_string().as_bytes(),
+                &[("REACH_AGENT_SOCKET", path)],
+            );
+            assert_eq!(code, 1, "{path}");
+            assert_eq!(v["status"], "error");
+            assert_eq!(v["action_allowed"], false);
+            assert!(v["result"]["reason"].is_string());
+            assert!(v["result"].get("start").is_none());
+        }
+    }
+
+    #[test]
+    fn agent_route_reports_service_errors_as_errors() {
+        let d = short_dir();
+        let socket = d.join("s.sock");
+        let denied = json!({"version": 1, "id": null, "ok": false, "error": {
+            "code": "permission_denied", "message": "denied",
+            "permission": "accessibility", "state": "denied"}});
+        let server = serve(&socket, vec![denied]);
+        let request = json!({"id":"e1","method":"accessibility","pid":42});
+        let (code, v) = with_socket(&socket, &request);
+        assert_eq!(code, 1);
+        assert_eq!(v["status"], "error");
+        assert_eq!(v["result"]["agent_error"]["code"], "permission_denied");
+        assert_eq!(v["result"]["agent_error"]["permission"], "accessibility");
+        server.join().unwrap();
+        // A bad request is refused before any connection.
+        let (code, v) = with_socket(
+            &socket,
+            &json!({"id":"e2","method":"accessibility","pid":0}),
+        );
+        assert_eq!(code, 1);
+        assert_eq!(v["status"], "error");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn legacy_helper_requests_never_touch_the_socket() {
+        let d = short_dir();
+        let socket = d.join("s.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let request = json!({"id":"l1","method":"accessibility","pid":1,
+            "ax_helper":"/no-such-ax"});
+        let (code, v) = with_socket(&socket, &request);
+        assert_eq!(code, 1);
+        assert_eq!(v["status"], "error");
+        assert!(v["result"]["reason"].is_string());
+        let err = listener.accept().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn describe_reports_the_agent_state() {
+        let d = short_dir();
+        let socket = d.join("s.sock");
+        let (code, v) = with_socket(&socket, &json!({"id":"d1","method":"describe"}));
+        assert_eq!(code, 0);
+        assert_eq!(v["result"]["agent"]["state"], "unavailable");
+        let methods = &v["result"]["methods"];
+        assert_eq!(
+            methods["capture"]["agent_fields"],
+            json!(["pid", "window_id", "image"])
+        );
+        assert_eq!(
+            methods["accessibility"]["agent_optional_fields"],
+            json!(["windows_only"])
+        );
+        let legacy = [
+            (
+                "capture",
+                json!(["pid", "window_id", "image", "capture_helper", "ax_helper"]),
+            ),
+            (
+                "capture_all_windows",
+                json!(["pid", "window_id", "image", "capture_helper", "ax_helper"]),
+            ),
+            ("accessibility", json!(["pid", "ax_helper"])),
+            (
+                "accessibility_subtree",
+                json!(["pid", "ax_helper", "source", "path"]),
+            ),
+        ];
+        let agent = [
+            ("capture", json!(["pid", "window_id", "image"])),
+            ("capture_all_windows", json!(["pid", "window_id", "image"])),
+            ("accessibility", json!(["pid"])),
+            ("accessibility_subtree", json!(["pid", "source", "path"])),
+        ];
+        for ((method, fields), (_, agent_fields)) in legacy.iter().zip(agent.iter()) {
+            assert_eq!(&methods[*method]["fields"], fields, "{method}");
+            assert_eq!(&methods[*method]["agent_fields"], agent_fields, "{method}");
+        }
+        let describe = ok(json!({"app": "ReachAgent", "app_version": "0.1.0",
+            "protocol_version": 1, "methods": [], "test_mode": true}));
+        let permissions = ok(json!({"accessibility": "granted",
+            "screen_recording": "unknown", "post_event": "unknown"}));
+        let server = serve(&socket, vec![describe, permissions]);
+        let (code, v) = with_socket(&socket, &json!({"id":"d2","method":"describe"}));
+        assert_eq!(code, 0);
+        assert_eq!(v["result"]["agent"]["state"], "running");
+        assert_eq!(
+            v["result"]["agent"]["permissions"]["accessibility"],
+            "granted"
+        );
+        let seen = server.join().unwrap();
+        let names: Vec<&str> = seen.iter().map(|r| r["method"].as_str().unwrap()).collect();
+        assert_eq!(names, ["describe", "permissions"]);
+        fs::remove_dir_all(d).unwrap();
+    }
 }
