@@ -8,7 +8,17 @@ use serde_json::{json, Value};
 pub const PROTOCOL_VERSION: u32 = 1;
 /// Longest accepted request line, in bytes, without the trailing newline.
 pub const MAX_LINE_BYTES: usize = 65536;
-pub const METHODS: [&str; 3] = ["describe", "permissions", "request_permissions"];
+pub const METHODS: [&str; 5] = [
+    "describe",
+    "permissions",
+    "request_permissions",
+    "capture",
+    "capture_all_windows",
+];
+/// Longest accepted `image` path of a capture request, in bytes.
+pub const MAX_IMAGE_PATH_BYTES: usize = 1024;
+/// Largest image side, in pixels, that a capture may report.
+const MAX_IMAGE_SIDE: u64 = 8192;
 pub const PERMISSIONS: [&str; 3] = ["accessibility", "screen_recording", "post_event"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +69,8 @@ pub enum Method {
     Describe,
     Permissions,
     RequestPermissions,
+    Capture,
+    CaptureAllWindows,
 }
 
 impl Method {
@@ -67,6 +79,8 @@ impl Method {
             "describe" => Some(Method::Describe),
             "permissions" => Some(Method::Permissions),
             "request_permissions" => Some(Method::RequestPermissions),
+            "capture" => Some(Method::Capture),
+            "capture_all_windows" => Some(Method::CaptureAllWindows),
             _ => None,
         }
     }
@@ -238,6 +252,125 @@ pub fn parse_requested(params: &Value) -> Result<Vec<Permission>, AgentError> {
         ));
     }
     Ok(requested)
+}
+
+/// The validated params of `capture` and `capture_all_windows`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureParams {
+    pub pid: i32,
+    pub window_id: u32,
+    pub image: String,
+}
+
+/// Exactly `pid`, `window_id` and `image`; the integers must be JSON integers in range and
+/// `image` an absolute `.png` path. The Swift `parseCaptureParams` follows the same rules.
+pub fn parse_capture_params(params: &Value) -> Result<CaptureParams, AgentError> {
+    let invalid = |message: &str| AgentError::new("invalid_params", message);
+    let object = params
+        .as_object()
+        .ok_or_else(|| invalid("params must be an object"))?;
+    if let Some(extra) = object
+        .keys()
+        .find(|k| !["pid", "window_id", "image"].contains(&k.as_str()))
+    {
+        return Err(invalid(&format!("unknown parameter `{extra}`")));
+    }
+    let pid = object
+        .get("pid")
+        .and_then(Value::as_i64)
+        .and_then(|n| i32::try_from(n).ok())
+        .filter(|n| *n > 0)
+        .ok_or_else(|| invalid("`pid` must be a positive 32-bit integer"))?;
+    let window_id = object
+        .get("window_id")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| *n > 0)
+        .ok_or_else(|| invalid("`window_id` must be a positive 32-bit integer"))?;
+    let image = object
+        .get("image")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("`image` must be a string"))?;
+    if !image.starts_with('/')
+        || !image.ends_with(".png")
+        || image.len() > MAX_IMAGE_PATH_BYTES
+        || image.contains('\0')
+    {
+        return Err(invalid(
+            "`image` must be an absolute .png path of at most 1024 bytes",
+        ));
+    }
+    Ok(CaptureParams {
+        pid,
+        window_id,
+        image: image.to_string(),
+    })
+}
+
+/// Check a capture result against the request that produced it. The first mismatch is
+/// reported as `<field>: <reason>`. `image_sha256` is not part of the result; the caller
+/// computes it from the file.
+pub fn check_capture_result(
+    method: Method,
+    params: &CaptureParams,
+    result: &Value,
+) -> Result<(), String> {
+    let expected_scope = match method {
+        Method::Capture => "onscreen_candidates",
+        Method::CaptureAllWindows => "all_window_candidates",
+        _ => return Err("method: not a capture method".to_string()),
+    };
+    let object = result
+        .as_object()
+        .ok_or_else(|| "result: not an object".to_string())?;
+    if object.get("window_id").and_then(Value::as_u64) != Some(u64::from(params.window_id)) {
+        return Err("window_id: differs from the request".to_string());
+    }
+    if object.get("owner_pid").and_then(Value::as_i64) != Some(i64::from(params.pid)) {
+        return Err("owner_pid: differs from the request".to_string());
+    }
+    if object.get("image_path").and_then(Value::as_str) != Some(params.image.as_str()) {
+        return Err("image_path: differs from the request".to_string());
+    }
+    for side in ["image_width", "image_height"] {
+        match object.get(side).and_then(Value::as_u64) {
+            Some(n) if (1..=MAX_IMAGE_SIDE).contains(&n) => {}
+            _ => {
+                return Err(format!(
+                    "{side}: must be an integer from 1 to {MAX_IMAGE_SIDE}"
+                ))
+            }
+        }
+    }
+    if object.get("capture_type").and_then(Value::as_str) != Some("desktop_independent_window") {
+        return Err("capture_type: must be desktop_independent_window".to_string());
+    }
+    if object.get("window_scope").and_then(Value::as_str) != Some(expected_scope) {
+        return Err(format!("window_scope: must be {expected_scope}"));
+    }
+    for flag in ["onscreen_before", "onscreen_after"] {
+        if !object.get(flag).is_some_and(Value::is_boolean) {
+            return Err(format!("{flag}: must be a boolean"));
+        }
+    }
+    if object.get("occlusion_checked") != Some(&Value::Bool(false)) {
+        return Err("occlusion_checked: must be false".to_string());
+    }
+    let frame = object
+        .get("window_frame_points")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "window_frame_points: must be an object".to_string())?;
+    for key in ["x", "y", "width", "height"] {
+        match frame.get(key).and_then(Value::as_f64) {
+            Some(n) if n.is_finite() && (!matches!(key, "width" | "height") || n > 0.0) => {}
+            _ => {
+                return Err(format!(
+                    "window_frame_points.{key}: must be a finite number"
+                ))
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn describe_result(app_version: &str, test_mode: bool) -> Value {
@@ -458,6 +591,221 @@ mod tests {
     }
 
     #[test]
+    fn capture_methods_are_registered() {
+        assert_eq!(Method::parse("capture"), Some(Method::Capture));
+        assert_eq!(
+            Method::parse("capture_all_windows"),
+            Some(Method::CaptureAllWindows)
+        );
+        assert_eq!(METHODS.len(), 5);
+        let d = describe_result("0.1.0", false);
+        assert_eq!(d["methods"], json!(METHODS));
+        let listed = d["methods"].as_array().expect("array");
+        assert!(listed.contains(&json!("capture")));
+        assert!(listed.contains(&json!("capture_all_windows")));
+    }
+
+    #[test]
+    fn parse_capture_params_accepts_a_valid_request() {
+        let got = parse_capture_params(&json!({"pid": 42, "window_id": 7, "image": "/tmp/a.png"}))
+            .expect("valid");
+        assert_eq!(
+            got,
+            CaptureParams {
+                pid: 42,
+                window_id: 7,
+                image: "/tmp/a.png".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn parse_capture_params_rejects_each_invalid_shape() {
+        let long = format!("/{}.png", "a".repeat(MAX_IMAGE_PATH_BYTES));
+        let ok = |pid: Value, window_id: Value, image: Value| json!({"pid": pid, "window_id": window_id, "image": image});
+        let invalid = [
+            json!([]),
+            json!(null),
+            json!({"window_id": 7, "image": "/a.png"}),
+            json!({"pid": 1, "image": "/a.png"}),
+            json!({"pid": 1, "window_id": 7}),
+            ok(json!(0), json!(7), json!("/a.png")),
+            ok(json!(-1), json!(7), json!("/a.png")),
+            ok(json!(1.5), json!(7), json!("/a.png")),
+            ok(json!("42"), json!(7), json!("/a.png")),
+            ok(json!(true), json!(7), json!("/a.png")),
+            ok(json!(2147483648_u64), json!(7), json!("/a.png")),
+            ok(json!(1), json!(0), json!("/a.png")),
+            ok(json!(1), json!(4294967296_u64), json!("/a.png")),
+            ok(json!(1), json!(7), json!("a.png")),
+            ok(json!(1), json!(7), json!("/tmp/a.jpg")),
+            ok(json!(1), json!(7), json!("/tmp/a\u{0}.png")),
+            ok(json!(1), json!(7), json!(long)),
+            ok(json!(1), json!(7), json!(5)),
+            json!({"pid": 1, "window_id": 7, "image": "/a.png", "ax_helper": "/x"}),
+        ];
+        for params in invalid {
+            let err = parse_capture_params(&params).expect_err(&params.to_string());
+            assert_eq!(err.code, "invalid_params", "{params}");
+        }
+        // The longest allowed path is still accepted.
+        let longest = format!("/{}.png", "a".repeat(MAX_IMAGE_PATH_BYTES - 5));
+        assert_eq!(longest.len(), MAX_IMAGE_PATH_BYTES);
+        assert!(parse_capture_params(&ok(json!(1), json!(7), json!(longest))).is_ok());
+    }
+
+    fn capture_report() -> Value {
+        json!({
+            "window_id": 7,
+            "owner_pid": 42,
+            "window_frame_points": {"x": 0.0, "y": 0.0, "width": 2.0, "height": 2.0},
+            "filter_content_rect_points": {"x": 0.0, "y": 0.0, "width": 2.0, "height": 2.0},
+            "point_pixel_scale": 1.0,
+            "image_width": 2,
+            "image_height": 2,
+            "capture_start_uptime_ns": 1,
+            "capture_end_uptime_ns": 2,
+            "capture_end_unix_seconds": 0.0,
+            "image_path": "/tmp/a.png",
+            "capture_type": "desktop_independent_window",
+            "window_scope": "onscreen_candidates",
+            "onscreen_before": true,
+            "onscreen_after": true,
+            "occlusion_checked": false
+        })
+    }
+
+    #[test]
+    fn check_capture_result_accepts_the_helper_report_and_rejects_mismatches() {
+        let params = CaptureParams {
+            pid: 42,
+            window_id: 7,
+            image: "/tmp/a.png".to_string(),
+        };
+        let report = capture_report();
+        assert_eq!(
+            check_capture_result(Method::Capture, &params, &report),
+            Ok(())
+        );
+        let mut all = report.clone();
+        all["window_scope"] = json!("all_window_candidates");
+        assert_eq!(
+            check_capture_result(Method::CaptureAllWindows, &params, &all),
+            Ok(())
+        );
+        assert!(check_capture_result(Method::Capture, &params, &all).is_err());
+        assert!(check_capture_result(Method::CaptureAllWindows, &params, &report).is_err());
+        assert!(check_capture_result(Method::Describe, &params, &report).is_err());
+
+        let broken: [(&str, Value); 14] = [
+            ("window_id", json!(8)),
+            ("owner_pid", json!(43)),
+            ("image_path", json!("/tmp/b.png")),
+            ("image_width", json!(0)),
+            ("image_width", json!(8193)),
+            ("image_width", json!("2")),
+            ("image_height", json!(0)),
+            ("capture_type", json!("full_screen")),
+            ("occlusion_checked", json!(true)),
+            ("occlusion_checked", Value::Null),
+            ("onscreen_after", json!("yes")),
+            (
+                "window_frame_points",
+                json!({"x": 0.0, "y": 0.0, "width": 0.0, "height": 2.0}),
+            ),
+            (
+                "window_frame_points",
+                json!({"y": 0.0, "width": 2.0, "height": 2.0}),
+            ),
+            ("window_scope", json!("onscreen")),
+        ];
+        for (field, value) in broken {
+            let mut bad = report.clone();
+            bad[field] = value.clone();
+            let err = check_capture_result(Method::Capture, &params, &bad)
+                .expect_err(&format!("{field} = {value}"));
+            assert!(err.contains(field), "{err} must name {field}");
+        }
+        let mut missing = report.clone();
+        missing
+            .as_object_mut()
+            .expect("object")
+            .remove("occlusion_checked");
+        assert!(check_capture_result(Method::Capture, &params, &missing).is_err());
+        assert!(check_capture_result(Method::Capture, &params, &json!([])).is_err());
+    }
+
+    #[test]
+    fn capture_sources_never_post_input_or_prompt_for_permissions() {
+        let capture = include_str!("../ReachAgentCapture.swift");
+        for needed in [
+            "SCScreenshotManager",
+            "desktopIndependentWindow",
+            "O_EXCL",
+            "O_NOFOLLOW",
+        ] {
+            assert!(
+                capture.contains(needed),
+                "ReachAgentCapture.swift must contain {needed}"
+            );
+        }
+        for forbidden in [
+            "CGEvent",
+            "postToPid",
+            "CGEventPost",
+            "AXUIElement",
+            "CGRequestScreenCaptureAccess",
+            "AXIsProcessTrustedWithOptions",
+            "CGPreflightScreenCaptureAccess",
+            "CGWindowListCreateImage",
+            "@main",
+        ] {
+            assert!(
+                !capture.contains(forbidden),
+                "ReachAgentCapture.swift must not contain {forbidden}"
+            );
+        }
+        let service = include_str!("../ReachAgent.swift");
+        for forbidden in ["ScreenCaptureKit", "SCScreenshotManager"] {
+            assert!(
+                !service.contains(forbidden),
+                "ReachAgent.swift must not contain {forbidden}"
+            );
+        }
+        assert_eq!(
+            service.matches("SystemCaptureBackend()").count(),
+            1,
+            "the real capture backend is created only in main"
+        );
+    }
+
+    #[test]
+    fn build_scripts_compile_the_capture_file() {
+        for script in [
+            include_str!("../build-agent.sh"),
+            include_str!("../build-agent-app.sh"),
+        ] {
+            assert!(script.contains("ReachAgent.swift ReachAgentCapture.swift"));
+        }
+    }
+
+    #[test]
+    fn service_doc_lists_the_capture_methods() {
+        let doc = include_str!("../docs/AGENT-SERVICE.md");
+        for needle in [
+            "capture_all_windows",
+            "capture_failed",
+            "screen_recording",
+            "image_sha256",
+        ] {
+            assert!(
+                doc.contains(needle),
+                "docs/AGENT-SERVICE.md must mention {needle}"
+            );
+        }
+    }
+
+    #[test]
     fn swift_source_declares_the_same_protocol() {
         let swift = include_str!("../ReachAgent.swift");
         assert!(swift.contains("let protocolVersion = 1"));
@@ -493,6 +841,7 @@ mod tests {
             "peer_uid_mismatch",
             "permission_denied",
             "not_requestable",
+            "capture_failed",
         ] {
             assert!(
                 swift.contains(&format!("\"{code}\"")),

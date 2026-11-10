@@ -2,16 +2,19 @@ import ApplicationServices
 import CoreGraphics
 import Foundation
 
-// ReachAgent service skeleton (issue #33). It listens on a Unix domain socket and speaks the
-// line-based JSON protocol described in docs/AGENT-SERVICE.md. It never captures the screen,
-// reads no accessibility tree, posts no input event and asks for no permission at start-up.
+// ReachAgent service (issues #33 and #35). It listens on a Unix domain socket and speaks the
+// line-based JSON protocol described in docs/AGENT-SERVICE.md. Window capture lives in
+// ReachAgentCapture.swift and runs only when `screen_recording` is granted. The service reads
+// no accessibility tree, posts no input event and asks for no permission at start-up.
 
 let protocolVersion = 1
 let appVersion = "0.1.0"
-let methods = ["describe", "permissions", "request_permissions"]
+let methods = ["describe", "permissions", "request_permissions", "capture", "capture_all_windows"]
 let permissionNames = ["accessibility", "screen_recording", "post_event"]
 let maxLineBytes = 65536
 let maxSocketPathBytes = 100
+let maxImagePathBytes = 1024
+let captureTimeoutSeconds = 30.0
 
 struct AgentError: Error {
     let code: String
@@ -68,7 +71,23 @@ struct TestPermissionProvider: PermissionProvider {
     func request(_ names: [String]) -> [String: String] { current() }
 }
 
-/// A method that needs a permission runs only when it is granted. No method needs one yet.
+/// Used by --self-test: `screen_recording` can be changed between connections, and nothing
+/// calls a system permission API.
+final class SelfTestPermissionProvider: PermissionProvider, @unchecked Sendable {
+    let performsRequests = false
+    private let lock = NSLock()
+    private var screenRecordingState = "unknown"
+    var screenRecording: String {
+        get { lock.lock(); defer { lock.unlock() }; return screenRecordingState }
+        set { lock.lock(); screenRecordingState = newValue; lock.unlock() }
+    }
+    func current() -> [String: String] {
+        ["accessibility": "unknown", "screen_recording": screenRecording, "post_event": "unknown"]
+    }
+    func request(_ names: [String]) -> [String: String] { current() }
+}
+
+/// A method that needs a permission runs only when it is granted. `capture` needs `screen_recording`.
 func requirePermission(_ name: String, in set: [String: String]) throws {
     let state = set[name] ?? "unknown"
     if state != "granted" {
@@ -191,8 +210,58 @@ func parseRequested(_ params: Any?) throws -> [String] {
     return requested
 }
 
+/// `pid`, `window_id` and `image`, nothing else. The Rust `parse_capture_params` has the same rules.
+func parseCaptureParams(_ params: Any?, includeOffscreen: Bool) throws -> CaptureRequest {
+    guard let object = params as? [String: Any] else {
+        throw AgentError("invalid_params", "params must be an object")
+    }
+    if let extra = object.keys.first(where: { !["pid", "window_id", "image"].contains($0) }) {
+        throw AgentError("invalid_params", "unknown parameter `\(extra)`")
+    }
+    guard let pid = isPlainInteger(object["pid"]), (1...2147483647).contains(pid) else {
+        throw AgentError("invalid_params", "`pid` must be a positive 32-bit integer")
+    }
+    guard let windowId = isPlainInteger(object["window_id"]), (1...4294967295).contains(windowId) else {
+        throw AgentError("invalid_params", "`window_id` must be a positive 32-bit integer")
+    }
+    guard let image = object["image"] as? String else {
+        throw AgentError("invalid_params", "`image` must be a string")
+    }
+    guard image.hasPrefix("/"), image.hasSuffix(".png"), image.utf8.count <= maxImagePathBytes,
+        !image.utf8.contains(0)
+    else {
+        throw AgentError("invalid_params", "`image` must be an absolute .png path of at most 1024 bytes")
+    }
+    return CaptureRequest(
+        windowId: UInt32(windowId), pid: Int32(pid), output: image, includeOffscreen: includeOffscreen)
+}
+
+/// Validate, check the permission, then run the backend. A backend never runs without
+/// `screen_recording` being granted, and nothing is created before that.
+func handleCapture(
+    _ id: String, _ object: [String: Any], includeOffscreen: Bool, provider: PermissionProvider,
+    backend: CaptureBackend
+) -> String {
+    do {
+        let request = try parseCaptureParams(object["params"], includeOffscreen: includeOffscreen)
+        try requirePermission("screen_recording", in: provider.current())
+        switch runBlocking(timeoutSeconds: captureTimeoutSeconds, { try await backend.capture(request) }) {
+        case .success(let report):
+            return okLine(id, report)
+        case .failure(let failure):
+            return errorLine(id, AgentError("capture_failed", failure.description))
+        }
+    } catch let error as AgentError {
+        return errorLine(id, error)
+    } catch {
+        return errorLine(id, AgentError("capture_failed", "\(error)"))
+    }
+}
+
 /// One request line (without its newline) in, one response line out.
-func handleLine(_ line: String, provider: PermissionProvider, testMode: Bool) -> String {
+func handleLine(_ line: String, provider: PermissionProvider, backend: CaptureBackend, testMode: Bool)
+    -> String
+{
     if line.utf8.count > maxLineBytes {
         return errorLine(nil, AgentError("invalid_json", "request line is too long"))
     }
@@ -237,6 +306,10 @@ func handleLine(_ line: String, provider: PermissionProvider, testMode: Bool) ->
         } catch {
             return errorLine(id, AgentError("invalid_params", "\(error)"))
         }
+    case "capture", "capture_all_windows":
+        return handleCapture(
+            id, object, includeOffscreen: method == "capture_all_windows", provider: provider,
+            backend: backend)
     default:
         return errorLine(id, AgentError("unknown_method", "unknown method `\(method)`"))
     }
@@ -314,7 +387,7 @@ func writeAll(_ fd: Int32, _ data: Data) -> Bool {
     return true
 }
 
-func handleConnection(_ fd: Int32, provider: PermissionProvider, testMode: Bool) {
+func handleConnection(_ fd: Int32, provider: PermissionProvider, backend: CaptureBackend, testMode: Bool) {
     var timeout = timeval(tv_sec: 30, tv_usec: 0)
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
@@ -340,7 +413,7 @@ func handleConnection(_ fd: Int32, provider: PermissionProvider, testMode: Bool)
             buffer.removeSubrange(buffer.startIndex...newline)
             let reply: String
             if let line = String(data: lineData, encoding: .utf8) {
-                reply = handleLine(line, provider: provider, testMode: testMode)
+                reply = handleLine(line, provider: provider, backend: backend, testMode: testMode)
             } else {
                 reply = errorLine(nil, AgentError("invalid_json", "the request is not UTF-8"))
             }
@@ -361,11 +434,18 @@ func rejectTooLongLine(_ fd: Int32) {
     guard writeAll(fd, Data((errorLine(nil, error) + "\n").utf8)) else { return }
     shutdown(fd, SHUT_WR)
     var chunk = [UInt8](repeating: 0, count: 8192)
-    for _ in 0..<16 where read(fd, &chunk, chunk.count) > 0 {}
+    for _ in 0..<16 {
+        if read(fd, &chunk, chunk.count) <= 0 { break }
+    }
 }
 
 /// Serve connections one after another. `maxConnections` stops the loop (self-test only).
-func serve(listenFd: Int32, provider: PermissionProvider, testMode: Bool, maxConnections: Int?) {
+/// Returns false when `accept` failed for good, true when `maxConnections` was reached.
+@discardableResult
+func serve(
+    listenFd: Int32, provider: PermissionProvider, backend: CaptureBackend, testMode: Bool,
+    maxConnections: Int?
+) -> Bool {
     var handled = 0
     while maxConnections == nil || handled < maxConnections! {
         let fd = accept(listenFd, nil, nil)
@@ -374,12 +454,13 @@ func serve(listenFd: Int32, provider: PermissionProvider, testMode: Bool, maxCon
             // would spin forever.
             if errno == EINTR || errno == ECONNABORTED { continue }
             fputs("accept failed (errno \(errno)); the service stops\n", stderr)
-            return
+            return false
         }
-        handleConnection(fd, provider: provider, testMode: testMode)
+        handleConnection(fd, provider: provider, backend: backend, testMode: testMode)
         close(fd)
         handled += 1
     }
+    return true
 }
 
 // MARK: - Self-test
@@ -466,9 +547,12 @@ func selfTest() -> Never {
     }
     check(stat(socketPath, &info) == 0 && (info.st_mode & 0o777) == 0o600, "socket mode is 0600")
 
+    let provider = SelfTestPermissionProvider()
     let done = DispatchSemaphore(value: 0)
     Thread.detachNewThread {
-        serve(listenFd: listener, provider: TestPermissionProvider(), testMode: true, maxConnections: 3)
+        serve(
+            listenFd: listener, provider: provider, backend: FakeCaptureBackend(), testMode: true,
+            maxConnections: 5)
         done.signal()
     }
 
@@ -524,8 +608,73 @@ func selfTest() -> Never {
     check(third.map { code($0[0]) } == "invalid_json", "over-long line")
     check(thirdClosed, "over-long line closes the connection")
 
-    check(done.wait(timeout: .now() + 10) == .success, "service stopped after three connections")
+    // Connection 4: `screen_recording` is unknown, so no capture may run and no file may appear.
+    let deniedPath = directory + "/denied.png"
+    let fourth = clientExchange(
+        path: socketPath,
+        lines: [
+            line(#"{"version":1,"id":"p","method":"capture","params":{"pid":42,"window_id":7,"image":"\#(deniedPath)"}}"#),
+            line(#"{"version":1,"id":"q","method":"capture","params":{"pid":42,"window_id":7,"image":"\#(deniedPath)","extra":1}}"#),
+            line(#"{"version":1,"id":"r","method":"capture_all_windows","params":{"pid":0,"window_id":7,"image":"\#(deniedPath)"}}"#),
+            line(#"{"version":1,"id":"s","method":"capture"}"#),
+        ], expecting: 4)
+    if let r = fourth {
+        let denied = r[0]["error"] as? [String: Any]
+        check(code(r[0]) == "permission_denied", "capture without permission is denied")
+        check(denied?["permission"] as? String == "screen_recording", "denial names screen_recording")
+        check(denied?["state"] as? String == "unknown", "denial reports the state")
+        check(code(r[1]) == "invalid_params", "extra capture parameter is invalid (before the permission)")
+        check(code(r[2]) == "invalid_params", "pid 0 is invalid")
+        check(code(r[3]) == "invalid_params", "missing capture params are invalid")
+    } else {
+        failures.append("connection 4 failed")
+    }
+    check(!FileManager.default.fileExists(atPath: deniedPath), "no file is created when the permission is missing")
+
+    // Connection 5: with the permission granted, the fake backend writes a synthetic PNG.
+    provider.screenRecording = "granted"
+    let shotPath = directory + "/shot.png"
+    let allPath = directory + "/all.png"
+    let keptPath = directory + "/kept.png"
+    let missingPath = directory + "/missing.png"
+    FileManager.default.createFile(atPath: keptPath, contents: Data("keep".utf8))
+    let fifth = clientExchange(
+        path: socketPath,
+        lines: [
+            line(#"{"version":1,"id":"a","method":"capture","params":{"pid":42,"window_id":7,"image":"\#(shotPath)"}}"#),
+            line(#"{"version":1,"id":"b","method":"capture","params":{"pid":42,"window_id":7,"image":"\#(shotPath)"}}"#),
+            line(#"{"version":1,"id":"c","method":"capture_all_windows","params":{"pid":42,"window_id":7,"image":"\#(allPath)"}}"#),
+            line(#"{"version":1,"id":"d","method":"capture","params":{"pid":42,"window_id":4242,"image":"\#(missingPath)"}}"#),
+            line(#"{"version":1,"id":"e","method":"capture","params":{"pid":42,"window_id":7,"image":"\#(keptPath)"}}"#),
+            line(#"{"version":1,"id":"f","method":"describe"}"#),
+        ], expecting: 6)
+    if let r = fifth {
+        let result = r[0]["result"] as? [String: Any]
+        check(r[0]["ok"] as? Bool == true, "capture succeeds with the permission")
+        check(result?["window_id"] as? Int == 7 && result?["owner_pid"] as? Int == 42, "capture echoes the window")
+        check(result?["image_width"] as? Int == 2 && result?["image_height"] as? Int == 2, "capture reports the size")
+        check(result?["window_scope"] as? String == "onscreen_candidates", "capture uses the onscreen scope")
+        check(result?["occlusion_checked"] as? Bool == false, "occlusion is not checked")
+        check(result?["image_path"] as? String == shotPath, "capture reports the image path")
+        check(code(r[1]) == "capture_failed", "a second capture to the same path fails")
+        let all = r[2]["result"] as? [String: Any]
+        check(all?["window_scope"] as? String == "all_window_candidates", "capture_all_windows uses the all-window scope")
+        check(code(r[3]) == "capture_failed", "a missing window fails")
+        check(code(r[4]) == "capture_failed", "an existing file is not overwritten")
+        let describe = r[5]["result"] as? [String: Any]
+        check(describe?["methods"] as? [String] == methods, "describe lists the capture methods")
+    } else {
+        failures.append("connection 5 failed")
+    }
+    let shot = FileManager.default.contents(atPath: shotPath)
+    check(shot.map { Array($0.prefix(4)) } == [0x89, 0x50, 0x4E, 0x47], "the image is a PNG")
+    check(stat(shotPath, &info) == 0 && (info.st_mode & 0o777) == 0o600, "the image mode is 0600")
+    check(FileManager.default.contents(atPath: keptPath) == Data("keep".utf8), "the existing file is unchanged")
+    check(!FileManager.default.fileExists(atPath: missingPath), "no file is created for a missing window")
+
+    check(done.wait(timeout: .now() + 10) == .success, "service stopped after five connections")
     close(listener)
+    for path in [shotPath, allPath, keptPath] { unlink(path) }
     unlink(socketPath)
     // `exit` does not run `defer`, so the directory is removed explicitly.
     check(rmdir(directory) == 0, "temporary directory removed")
@@ -559,7 +708,16 @@ struct ReachAgent {
         do {
             let listener = try makeListener(path: path)
             let provider: PermissionProvider = testMode ? TestPermissionProvider() : SystemPermissionProvider()
-            serve(listenFd: listener, provider: provider, testMode: testMode, maxConnections: nil)
+            let backend: CaptureBackend = testMode ? FakeCaptureBackend() : SystemCaptureBackend()
+            if !testMode { prepareScreenCapture() }
+            let stoppedNormally = serve(
+                listenFd: listener, provider: provider, backend: backend, testMode: testMode,
+                maxConnections: nil)
+            if !stoppedNormally {
+                close(listener)
+                unlink(path)
+                exit(1)
+            }
         } catch let error as AgentError {
             fputs("ReachAgent: \(error.code): \(error.message)\n", stderr)
             exit(2)

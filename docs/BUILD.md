@@ -20,7 +20,7 @@ printf '%s\n' '{"id":"check","method":"describe"}' | target/debug/cu-agent
 cargo test --locked
 ```
 
-`describe` 回報支援的單次 JSON 呼叫。詳見 [CLI 文件](AGENT-CLI.md)。ReachAgent 服務（尚在骨架階段）的協定見 [ReachAgent 服務協定](AGENT-SERVICE.md)。helper 路徑與輸出路徑必須使用呼叫者目前環境中的絕對路徑。不要沿用其他機器的範例路徑。
+`describe` 回報支援的單次 JSON 呼叫。詳見 [CLI 文件](AGENT-CLI.md)。ReachAgent 服務（協定與視窗擷取）的協定見 [ReachAgent 服務協定](AGENT-SERVICE.md)。helper 路徑與輸出路徑必須使用呼叫者目前環境中的絕對路徑。不要沿用其他機器的範例路徑。
 
 目前框架提供唯讀視窗、無障礙、截圖、OCR 與證據；結果需要 Agent 覆核。背景輸入、游標隔離、焦點隔離及圖片到視窗的座標尚未驗證。一般操作維持停用。
 
