@@ -26,6 +26,7 @@ use std::{
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 
+pub mod agent_protocol;
 pub mod ax_cg;
 pub mod calibration;
 pub mod capture_geometry;

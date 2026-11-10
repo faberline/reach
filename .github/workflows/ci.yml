@@ -51,6 +51,7 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - run: sh build-capture.sh
+      - run: sh build-agent.sh
       - run: cargo test --workspace --locked --no-fail-fast
   gate:
     name: gate
